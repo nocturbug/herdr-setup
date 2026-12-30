@@ -1,0 +1,17 @@
+.backup/
+.hermes/
+.qa/
+*.local.json
+*.error
+*.reset-*
+node_modules/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+*.pem
+*.key
+layouts/.state/
+data/
+shared.json
+view.json

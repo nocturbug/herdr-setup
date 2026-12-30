@@ -1,0 +1,390 @@
+diff --git a/crates/herdr-core/src/foreground.rs b/crates/herdr-core/src/foreground.rs
+index 5747cf1..bb0e31c 100644
+--- a/crates/herdr-core/src/foreground.rs
++++ b/crates/herdr-core/src/foreground.rs
+@@ -171,6 +171,92 @@ fn shell_root(root: &Foreground) -> bool {
+     matches!(name, "sh" | "bash" | "zsh" | "fish" | "nu" | "dash" | "ksh" | "tcsh")
+ }
+ 
++#[cfg(windows)]
++type HermesWitness = (Option<String>, Option<u32>, crate::resume::ForegroundOwner, String);
++
++#[cfg(windows)]
++fn is_hermes_launcher(fg: &Foreground) -> bool {
++    if fg.name.eq_ignore_ascii_case("hermes.exe") {
++        return true;
++    }
++    let helper = fg.name.eq_ignore_ascii_case("herdr-core.exe") || fg.name.eq_ignore_ascii_case("hc.exe");
++    helper
++        && fg.argv.get(1).is_some_and(|a| a == "__resume")
++        && (fg.argv.len() == 3 || (fg.argv.len() == 4 && fg.argv.get(3).is_some_and(|a| a == "--first")))
++}
++
++#[cfg(windows)]
++fn hermes_owner_cwd(witness: crate::resume::ForegroundOwner) -> Option<String> {
++    use crate::platform::{self, ProcessState};
++    let ProcessState::Alive(fg) = platform::resume_process(witness.foreground.pid) else {
++        return None;
++    };
++    if fg.identity != witness.foreground {
++        return None;
++    }
++    let ProcessState::Alive(owner) = platform::resume_process(witness.owner.pid) else {
++        return None;
++    };
++    if owner.identity != witness.owner || owner.user != fg.user {
++        return None;
++    }
++    let cwd = about(i32::try_from(witness.owner.pid).ok()?)?.cwd;
++    if cwd.is_empty() {
++        return None;
++    }
++    // Recheck birth identity after sampling PEB memory so PID reuse cannot leak another process's cwd.
++    match platform::resume_process(witness.owner.pid) {
++        ProcessState::Alive(after) if after.identity == witness.owner && after.user == fg.user => Some(cwd),
++        _ => None,
++    }
++}
++
++#[cfg(windows)]
++fn sample_hermes_cwd(core: &Core, id: u32, fg: &Foreground) -> Option<HermesWitness> {
++    if !is_hermes_launcher(fg) {
++        return None;
++    }
++    let fg_pid = u32::try_from(fg.pid).ok()?;
++    let (scope, pid, witness) = {
++        let st = core.lock();
++        let t = st.reg.terminals.get(&id).filter(|t| t.is_live())?;
++        if t.status.as_ref().is_none_or(|s| s.app != "hermes") {
++            return None;
++        }
++        (t.scope.clone(), t.pid, t.resume.as_ref()?.foreground_owner(fg_pid)?)
++    };
++    let cwd = hermes_owner_cwd(witness)?;
++    Some((scope, pid, witness, cwd))
++}
++
++#[cfg(windows)]
++fn apply_hermes_cwd(t: &crate::terminals::Terminal, fg: &mut Foreground, sampled: Option<HermesWitness>) {
++    let Some((scope, pid, witness, cwd)) = sampled else {
++        return;
++    };
++    let Ok(fg_pid) = u32::try_from(fg.pid) else {
++        return;
++    };
++    if t.scope == scope
++        && t.pid == pid
++        && t.status.as_ref().is_some_and(|s| s.app == "hermes")
++        && t.resume.as_ref().and_then(|r| r.foreground_owner(fg_pid)) == Some(witness)
++    {
++        fg.cwd = cwd;
++    }
++}
++
++#[cfg(not(windows))]
++struct HermesWitness;
++
++#[cfg(not(windows))]
++fn sample_hermes_cwd(_core: &Core, _id: u32, _fg: &Foreground) -> Option<HermesWitness> {
++    None
++}
++
++#[cfg(not(windows))]
++fn apply_hermes_cwd(_t: &crate::terminals::Terminal, _fg: &mut Foreground, _sampled: Option<HermesWitness>) {}
++
+ impl Core {
+     /// Keeps every live terminal's `foreground` current, with an event on each change.
+     pub async fn watch_foreground(self: Arc<Self>) {
+@@ -181,11 +267,15 @@ impl Core {
+             for id in live {
+                 self.reconcile_resume(id);
+                 let pgid = self.foreground(id).await;
+-                let now = (pgid > 0).then(|| about(pgid)).flatten();
++                let mut now = (pgid > 0).then(|| about(pgid)).flatten();
++                let witness = now.as_ref().and_then(|fg| sample_hermes_cwd(&self, id, fg));
+                 let mut st = self.lock();
+                 let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live()) else {
+                     continue;
+                 };
++                if let Some(fg) = now.as_mut() {
++                    apply_hermes_cwd(t, fg, witness);
++                }
+                 let at_shell = crate::platform::foreground_tracks_jobs()
+                     && now.as_ref().is_some_and(|n| Some(n.pid as u32) == t.pid && shell_root(n));
+                 let change = (at_shell && (t.status.is_some() || !t.records.is_empty())).then(|| {
+@@ -230,4 +320,26 @@ mod tests {
+             }
+         }
+     }
++
++    #[cfg(windows)]
++    #[test]
++    fn hermes_launcher_matches_only_hermes_and_resume_helper() {
++        let fg = |name: &str, argv: &[&str]| Foreground {
++            pid: 1,
++            name: name.into(),
++            argv: argv.iter().map(|s| (*s).into()).collect(),
++            cwd: String::new(),
++        };
++        assert!(is_hermes_launcher(&fg("hermes.exe", &["hermes.exe", "--cli"])));
++        assert!(is_hermes_launcher(&fg("Hermes.EXE", &["Hermes.EXE"])));
++        assert!(is_hermes_launcher(&fg("herdr-core.exe", &["herdr-core.exe", "__resume", "resume.json"])));
++        assert!(is_hermes_launcher(&fg("hc.exe", &["hc.exe", "__resume", "resume.json", "--first"])));
++        assert!(!is_hermes_launcher(&fg("hc.exe", &["hc.exe", "__resume"])));
++        assert!(!is_hermes_launcher(&fg("hc.exe", &["hc.exe", "__resume", "resume.json", "extra"])));
++        assert!(!is_hermes_launcher(&fg("hc.exe", &["hc.exe", "run", "__resume", "resume.json"])));
++        assert!(!is_hermes_launcher(&fg("hc.exe", &["hc.exe", "attach", "t1"])));
++        assert!(!is_hermes_launcher(&fg("python.exe", &["python.exe", "-m", "hermes"])));
++        assert!(!is_hermes_launcher(&fg("powershell.exe", &["powershell.exe", "-NoExit"])));
++        assert!(!is_hermes_launcher(&fg("claude.exe", &["claude.exe"])));
++    }
+ }
+diff --git a/crates/herdr-core/src/resume.rs b/crates/herdr-core/src/resume.rs
+index d8680da..6f80583 100644
+--- a/crates/herdr-core/src/resume.rs
++++ b/crates/herdr-core/src/resume.rs
+@@ -38,6 +38,14 @@ pub(crate) struct Identity {
+     pub start: u64,
+ }
+ 
++#[cfg(windows)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct ForegroundOwner {
++    pub root: Identity,
++    pub owner: Identity,
++    pub foreground: Identity,
++}
++
+ #[derive(Clone, Deserialize, PartialEq, Serialize)]
+ pub(crate) struct Resume {
+     token: String,
+@@ -182,6 +190,31 @@ impl Resume {
+             .map(|(_, record)| record)
+     }
+ 
++    #[cfg(windows)]
++    pub(crate) fn foreground_owner(&self, fg_pid: u32) -> Option<ForegroundOwner> {
++        let root = self.root?;
++        let record = self.choice()?;
++        if record.gone_since.is_some() {
++            return None;
++        }
++        let mut matches = record.ancestors.iter().copied().filter(|id| id.pid == fg_pid);
++        let foreground = matches.next()?;
++        if matches.next().is_some() {
++            return None;
++        }
++        let records = || self.words.values().filter_map(|w| w.record.as_ref());
++        let ambiguous = records().any(|other| {
++            other.owner != record.owner
++                && other.gone_since.is_none()
++                && !records().any(|ancestor| other.ancestors.contains(&ancestor.owner))
++                && other.ancestors.iter().any(|id| id.pid == fg_pid)
++        });
++        if ambiguous {
++            return None;
++        }
++        Some(ForegroundOwner { root, owner: record.owner, foreground })
++    }
++
+     pub(crate) fn prepare(
+         &self,
+         state: &std::path::Path,
+@@ -369,4 +402,28 @@ mod tests {
+         let public = serde_json::to_string(&crate::terminals::Public(t.clone())).unwrap();
+         assert!(!public.contains("resume") && !public.contains("private-command") && !public.contains("private-token"));
+     }
++
++    #[cfg(windows)]
++    #[test]
++    fn foreground_owner_requires_unique_live_choice_under_foreground_pid() {
++        let mut s = state();
++        let (root, launcher, child, grand, sibling) =
++            (owner(100, 1), owner(200, 2), owner(300, 3), owner(301, 4), owner(400, 5));
++        assert!(set(&mut s, 10, 60, child, &[launcher, root]));
++        assert_eq!(s.foreground_owner(200), None, "no root");
++        s.root = Some(root);
++        assert_eq!(s.foreground_owner(200), Some(ForegroundOwner { root, owner: child, foreground: launcher }));
++        assert_eq!(s.foreground_owner(300), None, "owner itself is not an ancestor");
++        assert_eq!(s.foreground_owner(999), None, "unrelated foreground");
++
++        assert!(set(&mut s, 20, 60, grand, &[child, launcher, root]));
++        assert_eq!(s.foreground_owner(200), Some(ForegroundOwner { root, owner: child, foreground: launcher }));
++
++        assert!(set(&mut s, 30, 60, sibling, &[launcher, root]));
++        assert_eq!(s.foreground_owner(200), None, "two unrelated live records under foreground");
++
++        s.words.remove(&400);
++        assert!(s.check_exit(child, true, 60_000));
++        assert_eq!(s.foreground_owner(200), None, "exiting choice is stale");
++    }
+ }
+diff --git a/crates/herdr-core/tests/windows.rs b/crates/herdr-core/tests/windows.rs
+index ae3a2ed..b3048df 100644
+--- a/crates/herdr-core/tests/windows.rs
++++ b/crates/herdr-core/tests/windows.rs
+@@ -1051,3 +1051,164 @@ fn a_lost_kept_terminal_shows_what_its_program_left_above_the_new_shell() {
+     let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle:?} missing: {text:?}"));
+     assert!(at("left-on-screen") < at("this is a new shell") && at("this is a new shell") < at("after-2"), "{text:?}");
+ }
++
++fn hermes_qa_session() -> Session {
++    static N: AtomicU32 = AtomicU32::new(0);
++    let name = format!("hqa-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
++    let user_profile = PathBuf::from(std::env::var_os("USERPROFILE").expect("USERPROFILE must be set"));
++    let root = user_profile.join(r"AppData\Local").join(format!("hc-{name}"));
++    let _ = std::fs::remove_dir_all(&root);
++    std::fs::create_dir_all(&root).unwrap();
++    LIVE.lock().unwrap().push((name.clone(), root.clone()));
++    Session { name, root }
++}
++
++fn ps_quote(value: &str) -> String {
++    format!("'{}'", value.replace('\'', "''"))
++}
++
++fn check_hermes_launch_cwd(
++    s: &Session,
++    case: &str,
++    argv: Vec<String>,
++    send: Option<&str>,
++    env: &Value,
++    project: &str,
++) -> Result<(), String> {
++    let (directory, prefix) = herdr_core::platform::endpoints(&s.root);
++    let stream = herdr_core::platform::connect(&directory.join(format!("{prefix}{}.sock", s.name)))
++        .map_err(|e| format!("{case}: connect failed: {e}"))?;
++    let params = json!({ "argv": argv, "cwd": project, "env": env });
++    let terminal = herdr_core::client::call(&stream, "terminal.run", params)
++        .map_err(|e| format!("{case}: terminal.run failed: {e:?}"))?;
++    let t = terminal["address"].as_str().ok_or_else(|| format!("{case}: missing address: {terminal}"))?;
++    let stop = |t: &str| {
++        let _ = s.out(&["kill", t]);
++        let wait = Instant::now();
++        while s.json(&["get", t])["state"] != "finished" && wait.elapsed() < Duration::from_secs(10) {
++            std::thread::sleep(Duration::from_millis(100));
++        }
++    };
++
++    if let Some(line) = send {
++        let prompt_start = Instant::now();
++        loop {
++            let info = s.json(&["get", t]);
++            if info["state"] == "finished" {
++                return Err(format!("{case}: shell exited before prompt: {info}\n{}", s.read(t)));
++            }
++            if s.read(t).contains("PS ") {
++                break;
++            }
++            if prompt_start.elapsed() >= Duration::from_secs(20) {
++                stop(t);
++                return Err(format!("{case}: timed out waiting for shell prompt: {info}\n{}", s.read(t)));
++            }
++            std::thread::sleep(Duration::from_millis(100));
++        }
++        let (code, out) = s.out(&["send", t, line]);
++        if code != 0 {
++            stop(t);
++            return Err(format!("{case}: send failed ({code}): {out}"));
++        }
++    }
++
++    let is_shell =
++        |name: &str| matches!(name.to_ascii_lowercase().as_str(), "powershell.exe" | "pwsh.exe" | "powershell" | "pwsh");
++    let start = Instant::now();
++    loop {
++        let info = s.json(&["get", t]);
++        if info["state"] == "finished" {
++            return Err(format!("{case}: exited before OSC status app=hermes: {info}\n{}", s.read(t)));
++        }
++        let fg_cwd = info["foreground"]["cwd"].as_str().is_some_and(|cwd| !cwd.is_empty());
++        let fg_app = info["foreground"]["name"].as_str().is_some_and(|name| !is_shell(name));
++        if info["status"]["app"] == "hermes" && fg_cwd && fg_app {
++            break;
++        }
++        if start.elapsed() >= Duration::from_secs(60) {
++            let screen = s.read(t);
++            stop(t);
++            return Err(format!("{case}: timed out waiting for app=hermes and foreground: {info}\n{screen}"));
++        }
++        std::thread::sleep(Duration::from_millis(200));
++    }
++
++    // Give foreground polling time to observe any launcher chdir to Temp after app=hermes.
++    std::thread::sleep(Duration::from_millis(1000));
++    let info = s.json(&["get", t]);
++    if info["state"] != "live" {
++        return Err(format!("{case}: exited after OSC status app=hermes: {info}\n{}", s.read(t)));
++    }
++    let cwd = info["foreground"]["cwd"].as_str().unwrap_or_default().to_string();
++    stop(t);
++
++    let expected = std::fs::canonicalize(project).unwrap();
++    let actual = std::fs::canonicalize(&cwd)
++        .map_err(|e| format!("{case}: could not canonicalize foreground.cwd {cwd:?}: {e}; {info}"))?;
++    let user_profile = PathBuf::from(std::env::var_os("USERPROFILE").expect("USERPROFILE must be set"));
++    let temps = [std::env::temp_dir(), user_profile.join(r"AppData\Local\Temp")];
++    if temps.iter().filter_map(|p| std::fs::canonicalize(p).ok()).any(|temp| {
++        actual == temp || (actual.starts_with(&temp) && !expected.starts_with(&temp))
++    }) {
++        return Err(format!("{case}: foreground.cwd moved to Temp ({cwd:?}); expected {project:?}; {info}"));
++    }
++    if actual != expected {
++        return Err(format!("{case}: foreground.cwd was {cwd:?}; expected {project:?}; {info}"));
++    }
++    Ok(())
++}
++
++#[test]
++fn hermes_launch_keeps_the_project_folder_as_foreground_cwd() {
++    let env_opt = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
++    let (Some(launcher), Some(profile)) = (env_opt("HC_HERMES_QA_LAUNCHER"), env_opt("HC_HERMES_QA_PROFILE")) else {
++        eprintln!("skipping: set HC_HERMES_QA_LAUNCHER and HC_HERMES_QA_PROFILE");
++        return;
++    };
++
++    let s = hermes_qa_session();
++    s.json(&["server", "start"]);
++    let project_dir = s.root.join("fixture project");
++    std::fs::create_dir_all(&project_dir).unwrap();
++    let project = project_dir.display().to_string();
++
++    let mut hermes_args = Vec::new();
++    let mut env = serde_json::Map::new();
++    if Path::new(&profile).is_absolute() {
++        assert!(Path::new(&profile).is_dir(), "HC_HERMES_QA_PROFILE directory missing: {profile}");
++        env.insert("HERMES_HOME".into(), json!(profile));
++    } else {
++        hermes_args.push("--profile".into());
++        hermes_args.push(profile);
++    }
++    hermes_args.extend(["--cli".into(), "--in".into(), project.clone()]);
++    let env = Value::Object(env);
++
++    let ps_args = hermes_args.iter().map(|a| ps_quote(a)).collect::<Vec<_>>().join(" ");
++    let ps_command = format!("& {} {ps_args}", ps_quote(&launcher));
++    let mut direct_argv = vec![launcher];
++    direct_argv.extend(hermes_args);
++
++    let cases = [
++        (
++            "native-menu",
++            vec!["powershell.exe".into(), "-NoExit".into(), "-Command".into(), ps_command.clone()],
++            None,
++        ),
++        ("direct-argv", direct_argv, None),
++        (
++            "manual-shell",
++            vec!["powershell.exe".into(), "-NoProfile".into(), "-NoExit".into()],
++            Some(ps_command.as_str()),
++        ),
++    ];
++
++    let mut failures = Vec::new();
++    for (case, argv, send) in cases {
++        if let Err(err) = check_hermes_launch_cwd(&s, case, argv, send, &env, &project) {
++            failures.push(err);
++        }
++    }
++    assert!(failures.is_empty(), "{}", failures.join("\n"));
++}

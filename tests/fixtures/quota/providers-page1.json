@@ -1,0 +1,22 @@
+{
+  "connections": [
+    {
+      "id": "conn-codex-1",
+      "provider": "codex",
+      "name": "Codex Account A",
+      "isActive": true
+    },
+    {
+      "id": "conn-codex-off",
+      "provider": "codex",
+      "name": "Codex Disabled",
+      "isActive": false
+    }
+  ],
+  "pagination": {
+    "page": 1,
+    "pageSize": 100,
+    "total": 3,
+    "totalPages": 2
+  }
+}

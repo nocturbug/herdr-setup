@@ -1,0 +1,20 @@
+{
+  "connectionId": "conn-codex-1",
+  "provider": "codex",
+  "quotas": [
+    {
+      "name": "5h",
+      "modelKey": "5h",
+      "remainingPercentage": 70,
+      "resetAt": "2026-12-28T17:00:00Z",
+      "recurring": true
+    },
+    {
+      "name": "Weekly",
+      "modelKey": "Weekly",
+      "remainingPercentage": 60,
+      "resetAt": "2027-01-04T00:00:00Z",
+      "recurring": true
+    }
+  ]
+}

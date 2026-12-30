@@ -1,0 +1,36 @@
+{
+  "connectionId": "conn-agy-raw",
+  "provider": "antigravity",
+  "quotas": {
+    "gemini-2.5-pro": {
+      "displayName": "Gemini 2.5 Pro",
+      "remainingPercentage": 80,
+      "resetAt": "2027-01-04T00:00:00Z"
+    },
+    "gemini-2.5-flash": {
+      "displayName": "Gemini 2.5 Flash",
+      "remainingPercentage": 25,
+      "resetAt": "2027-01-04T00:00:00Z"
+    },
+    "gemini-3-pro-argon": {
+      "displayName": "Gemini 3 Pro Argon",
+      "remainingPercentage": 90,
+      "resetAt": "2027-01-04T00:00:00Z"
+    },
+    "gemini-3-flash-argon": {
+      "displayName": "Gemini 3 Flash Argon",
+      "remainingPercentage": 40,
+      "resetAt": "2027-01-04T00:00:00Z"
+    },
+    "claude-sonnet-4-5": {
+      "displayName": "Claude Sonnet 4.5",
+      "remainingPercentage": 60,
+      "resetAt": "2027-01-04T00:00:00Z"
+    },
+    "claude-opus-4-5": {
+      "displayName": "Claude Opus 4.5",
+      "remainingPercentage": 15,
+      "resetAt": "2027-01-04T00:00:00Z"
+    }
+  }
+}

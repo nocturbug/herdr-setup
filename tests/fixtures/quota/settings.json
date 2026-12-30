@@ -1,0 +1,10 @@
+{
+  "quotaVisibility": {
+    "codex": {
+      "hidden": ["Weekly"]
+    },
+    "gemini": {
+      "hidden": ["Pro-Hidden"]
+    }
+  }
+}

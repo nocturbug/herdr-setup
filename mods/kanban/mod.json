@@ -1,0 +1,20 @@
+{
+  "place": "none",
+  "title": "Kanban",
+  "overlay": {
+    "kind": "dialog",
+    "modal": true,
+    "width": 0.9,
+    "height": 0.85
+  },
+  "palette": [
+    {
+      "title": "Open Kanban board",
+      "command": "mod.open",
+      "args": {
+        "name": "kanban"
+      },
+      "words": "kanban board tasks project"
+    }
+  ]
+}

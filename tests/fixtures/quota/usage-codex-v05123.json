@@ -1,0 +1,30 @@
+{
+  "connectionId": "conn-codex-v5",
+  "provider": "codex",
+  "quotas": {
+    "session": {
+      "remaining": 0,
+      "resetAt": "2026-12-28T17:00:00Z"
+    },
+    "weekly": {
+      "remaining": 62,
+      "resetAt": "2027-01-04T00:00:00Z"
+    },
+    "spark_session": {
+      "remaining": 85,
+      "resetAt": "2026-12-28T17:00:00Z"
+    },
+    "spark_weekly": {
+      "remaining": 40,
+      "resetAt": "2027-01-04T00:00:00Z"
+    },
+    "review_session": {
+      "remaining": 100,
+      "resetAt": "2026-12-28T17:00:00Z"
+    },
+    "review_weekly": {
+      "remaining": 15,
+      "resetAt": "2027-01-04T00:00:00Z"
+    }
+  }
+}

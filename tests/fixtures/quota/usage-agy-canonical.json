@@ -1,0 +1,61 @@
+{
+  "connectionId": "conn-agy-1",
+  "provider": "antigravity",
+  "quotas": {
+    "gemini_session": {
+      "displayName": "Gemini Session",
+      "remainingPercentage": 70,
+      "resetAt": "2026-12-28T20:00:00Z"
+    },
+    "gemini_weekly": {
+      "displayName": "Gemini Weekly",
+      "remainingPercentage": 55,
+      "resetAt": "2027-01-04T00:00:00Z"
+    },
+    "gemini_argon_session": {
+      "displayName": "Gemini Argon Session",
+      "remainingPercentage": 80,
+      "resetAt": "2026-12-28T20:00:00Z"
+    },
+    "gemini_argon_weekly": {
+      "displayName": "Gemini Argon Weekly",
+      "remainingPercentage": 65,
+      "resetAt": "2027-01-04T00:00:00Z"
+    },
+    "claude_gpt_session": {
+      "displayName": "Claude / GPT Session",
+      "remainingPercentage": 45,
+      "resetAt": "2026-12-28T20:00:00Z"
+    },
+    "claude_gpt_weekly": {
+      "displayName": "Claude / GPT Weekly",
+      "remainingPercentage": 30,
+      "resetAt": "2027-01-04T00:00:00Z"
+    },
+    "gemini-2.5-pro": {
+      "displayName": "Gemini 2.5 Pro",
+      "remainingPercentage": 70,
+      "resetAt": "2026-12-28T20:00:00Z"
+    },
+    "gemini-2.5-flash": {
+      "displayName": "Gemini 2.5 Flash",
+      "remainingPercentage": 90,
+      "resetAt": "2026-12-28T20:00:00Z"
+    },
+    "gemini-3-pro-argon": {
+      "displayName": "Gemini 3 Pro Argon",
+      "remainingPercentage": 80,
+      "resetAt": "2026-12-28T20:00:00Z"
+    },
+    "claude-sonnet-4-5": {
+      "displayName": "Claude Sonnet 4.5",
+      "remainingPercentage": 45,
+      "resetAt": "2026-12-28T20:00:00Z"
+    },
+    "gpt-oss-120b-medium": {
+      "displayName": "GPT OSS 120B",
+      "remainingPercentage": 50,
+      "resetAt": "2026-12-28T20:00:00Z"
+    }
+  }
+}

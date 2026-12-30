@@ -1,0 +1,16 @@
+{
+  "connections": [
+    {
+      "id": "conn-gemini-1",
+      "provider": "gemini",
+      "name": "Gemini Account A",
+      "isActive": true
+    }
+  ],
+  "pagination": {
+    "page": 2,
+    "pageSize": 100,
+    "total": 3,
+    "totalPages": 2
+  }
+}

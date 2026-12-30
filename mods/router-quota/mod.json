@@ -1,0 +1,17 @@
+{
+  "place": "none",
+  "title": "9Router quota",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "9Router settings",
+      "command": "router-quota.settings",
+      "words": "9router quota settings url token"
+    },
+    {
+      "title": "9Router LAN login",
+      "command": "router-quota.login",
+      "words": "9router login password cookie lan"
+    }
+  ]
+}

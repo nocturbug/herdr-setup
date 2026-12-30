@@ -1,0 +1,29 @@
+{
+  "connectionId": "conn-gemini-1",
+  "provider": "gemini",
+  "quotas": [
+    {
+      "name": "Flash",
+      "modelKey": "Flash",
+      "used": 100,
+      "total": 100,
+      "resetAt": "2026-12-29T00:00:00Z",
+      "recurring": true
+    },
+    {
+      "name": "Pro",
+      "modelKey": "Pro",
+      "percentage": 25,
+      "percentageIsUsed": true,
+      "resetAt": "2026-12-29T00:00:00Z",
+      "recurring": true
+    },
+    {
+      "name": "Pro-Hidden",
+      "modelKey": "Pro-Hidden",
+      "remainingPercentage": 90,
+      "resetAt": "2026-12-29T00:00:00Z",
+      "recurring": true
+    }
+  ]
+}

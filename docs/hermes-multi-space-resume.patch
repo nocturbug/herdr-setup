@@ -1,0 +1,17 @@
+diff --git a/hermes_cli/cli_chat_turn_mixin.py b/hermes_cli/cli_chat_turn_mixin.py
+index 2544339dce..57b03118d9 100644
+--- a/hermes_cli/cli_chat_turn_mixin.py
++++ b/hermes_cli/cli_chat_turn_mixin.py
+@@ -80,9 +80,11 @@ class CLIChatTurnMixin:
+             return
+         from hermes_cli.terminal_notify import write_tty
+         app = getattr(self, "_app", None)
+-        if app is None or not getattr(app, "_is_running", False):
++        if app is None:
+             write_tty(seq)
+             return
++        # The startup thread can run after patch_stdout() but before app.run().
++        # Use the app's raw output even then: the stdout proxy escapes ESC.
+         from hermes_cli.cli_terminal_mixin import _run_on_app_loop, _write_terminal_sequence
+ 
+         def _emit() -> None:

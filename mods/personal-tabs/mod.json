@@ -1,0 +1,20 @@
+{
+  "place": "none",
+  "title": "Personal tabs",
+  "cloned_from": {
+    "name": "sheet-tabs",
+    "version": "0.1.21"
+  },
+  "palette": [
+    {
+      "title": "Toggle Workers panel",
+      "command": "personal-tabs.toggle-workers",
+      "words": "worker agent panel"
+    },
+    {
+      "title": "Show and expand Agents (left sidebar)",
+      "command": "personal-tabs.show-agents",
+      "words": "agents sidebar show expand restore"
+    }
+  ]
+}

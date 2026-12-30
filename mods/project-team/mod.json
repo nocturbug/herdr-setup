@@ -1,0 +1,20 @@
+{
+  "place": "none",
+  "title": "Initialize Project Team",
+  "overlay": {
+    "kind": "dialog",
+    "modal": true,
+    "width": 560,
+    "height": 430
+  },
+  "palette": [
+    {
+      "title": "Initialize Project Team",
+      "command": "mod.open",
+      "args": {
+        "name": "project-team"
+      },
+      "words": "initialize project team workers board roster agents provision"
+    }
+  ]
+}
