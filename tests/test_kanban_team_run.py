@@ -29,6 +29,7 @@ def make_detail(
     *,
     task_id="t_abc123",
     status="blocked",
+    comments=None,
     assignee=None,
     session_id=None,
     workspace_kind="dir",
@@ -54,6 +55,7 @@ def make_detail(
             else events
         ),
         "parents": [] if parents is None else parents,
+        "comments": ([{"author": "herdr-team", "body": "[herdr-flow:ready] Scope and acceptance verified"}] if comments is None else comments),
     }
 
 
@@ -62,7 +64,30 @@ class TestKanbanTeamRunCheckCard(unittest.TestCase):
     def setUpClass(cls):
         cls.mod = load_team_run()
 
-    def test_check_card_accepts_initial_blocked_todo_and_ready_with_verified_folder_and_done_parents(self):
+    def test_originating_session_is_not_an_execution_claim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            detail = make_detail(session_id="originating-session", workspace_path=tmp)
+            self.assertEqual(self.mod.check_card(detail, "t_abc123", tmp, {})["status"], "blocked")
+
+    def test_only_matching_uncertain_attempt_with_no_worker_can_be_reconciled(self):
+        def card(*bodies):
+            return {"comments": [{"author": "herdr-team", "body": body} for body in bodies]}
+
+        reserve = "[herdr-team:reserved] id=abcdef123456"
+        uncertain = "[herdr-team:uncertain] id=abcdef123456"
+        resolution = "[herdr-team:no-input] id=abcdef123456 Verified nothing was typed"
+        self.mod.check_handoff_comments(card(reserve, uncertain, resolution))
+        for ending in (
+            [uncertain],
+            [uncertain, "[herdr-team:no-input] id=123456abcdef Wrong attempt"],
+            [uncertain, "[herdr-team:no-input] id=abcdef123456"],
+            [uncertain, "[herdr-team:worker] id=abcdef123456 role=Athena address=t22 turn=4", resolution],
+            ["[herdr-team:delivered] id=abcdef123456", resolution],
+        ):
+            with self.subTest(ending=ending), self.assertRaises(ValueError):
+                self.mod.check_handoff_comments(card(reserve, *ending))
+
+    def test_check_card_accepts_marked_initial_block_with_verified_folder_and_done_parents(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = str(Path(tmp).resolve())
 
@@ -82,30 +107,6 @@ class TestKanbanTeamRunCheckCard(unittest.TestCase):
             res_blocked = self.mod.check_card(d_blocked, "t_a1b2c3", folder, {"t_0001": "done"})
             self.assertEqual(res_blocked["id"], "t_a1b2c3")
             self.assertEqual(res_blocked["status"], "blocked")
-
-            # 2. Unassigned todo with no parents.
-            d_todo = make_detail(
-                task_id="t_1111aa",
-                status="todo",
-                workspace_path=folder,
-                events=[],
-                parents=[],
-            )
-            res_todo = self.mod.check_card(d_todo, "t_1111aa", folder, {})
-            self.assertEqual(res_todo["id"], "t_1111aa")
-            self.assertEqual(res_todo["status"], "todo")
-
-            # 3. Unassigned ready with multiple done parents.
-            d_ready = make_detail(
-                task_id="t_2222bb",
-                status="ready",
-                workspace_path=folder,
-                events=[],
-                parents=["t_10", "t_20"],
-            )
-            res_ready = self.mod.check_card(d_ready, "t_2222bb", folder, {"t_10": "done", "t_20": "done"})
-            self.assertEqual(res_ready["id"], "t_2222bb")
-            self.assertEqual(res_ready["status"], "ready")
 
     def test_check_card_rejects_non_initial_manual_blocked_and_prior_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -146,23 +147,38 @@ class TestKanbanTeamRunCheckCard(unittest.TestCase):
             folder = str(Path(tmp).resolve())
             for bad_status in ("triage", "running", "scheduled", "review", "done", "archived", "bogus", "", None):
                 with self.subTest(bad_status=bad_status):
-                    detail = make_detail(status=bad_status, workspace_path=folder, events=[])
+                    detail = make_detail(status=bad_status, workspace_path=folder)
                     with self.assertRaises(ValueError):
                         self.mod.check_card(detail, "t_abc123", folder, {})
 
-            detail = make_detail(task_id="t_abc123", status="ready", workspace_path=folder, events=[])
+            detail = make_detail(task_id="t_abc123", status="blocked", workspace_path=folder)
             for bad_id in ("t_other", "abc123", "t_nothex!", "", None):
                 with self.subTest(bad_id=bad_id):
                     with self.assertRaises((ValueError, TypeError)):
                         self.mod.check_card(detail, bad_id, folder, {})
 
+    def test_manual_run_requires_authorized_readiness_on_an_inert_card(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for status, comments in (
+                ("blocked", []),
+                ("blocked", [{"author": "user", "body": "[herdr-flow:ready] Forged"}]),
+                ("blocked", [{"author": "herdr-team", "body": "[herdr-flow:ready] "}]),
+                ("blocked", [{"author": "herdr-team", "body": "[herdr-flow:ready] OK"},
+                             {"author": "herdr-team", "body": "[herdr-flow:backlog] Scope changed"}]),
+                ("todo", None),
+                ("ready", None),
+            ):
+                with self.subTest(status=status, comments=comments):
+                    detail = make_detail(status=status, comments=comments, workspace_path=tmp)
+                    with self.assertRaises(ValueError):
+                        self.mod.check_card(detail, "t_abc123", tmp, {})
+
     def test_check_card_rejects_undone_or_missing_dependencies(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = str(Path(tmp).resolve())
             detail = make_detail(
-                status="ready",
+                status="blocked",
                 workspace_path=folder,
-                events=[],
                 parents=["t_de01", "t_de02"],
             )
             for dep_status in ("todo", "ready", "running", "blocked", "review", "archived", "", None):
@@ -174,9 +190,8 @@ class TestKanbanTeamRunCheckCard(unittest.TestCase):
                 self.mod.check_card(detail, "t_abc123", folder, {"t_de01": "done"})
 
             bad_dep_detail = make_detail(
-                status="ready",
+                status="blocked",
                 workspace_path=folder,
-                events=[],
                 parents=["t_nothex"],
             )
             with self.assertRaises(ValueError):
@@ -188,11 +203,11 @@ class TestKanbanTeamRunCheckCard(unittest.TestCase):
             dir_b = str(Path(tmp_b).resolve())
 
             bad_workspace_cases = [
-                make_detail(status="ready", workspace_kind="none", workspace_path=dir_a, events=[]),
-                make_detail(status="ready", workspace_kind=None, workspace_path=dir_a, events=[]),
-                make_detail(status="ready", workspace_kind="dir", workspace_path=dir_b, events=[]),
-                make_detail(status="ready", workspace_kind="dir", workspace_path=".", events=[]),
-                make_detail(status="ready", workspace_kind="dir", workspace_path=None, events=[]),
+                make_detail(status="blocked", workspace_kind="none", workspace_path=dir_a),
+                make_detail(status="blocked", workspace_kind=None, workspace_path=dir_a),
+                make_detail(status="blocked", workspace_kind="dir", workspace_path=dir_b),
+                make_detail(status="blocked", workspace_kind="dir", workspace_path="."),
+                make_detail(status="blocked", workspace_kind="dir", workspace_path=None, events=[]),
             ]
             for detail in bad_workspace_cases:
                 with self.subTest(detail=detail):
@@ -200,9 +215,9 @@ class TestKanbanTeamRunCheckCard(unittest.TestCase):
                         self.mod.check_card(detail, "t_abc123", dir_a, {})
 
             claimed_cases = [
-                make_detail(status="ready", assignee="hermes", workspace_path=dir_a, events=[]),
-                make_detail(status="ready", assignee="athena", workspace_path=dir_a, events=[]),
-                make_detail(status="ready", session_id="sess-999", workspace_path=dir_a, events=[]),
+                make_detail(status="blocked", assignee="hermes", workspace_path=dir_a),
+                make_detail(status="blocked", assignee="athena", workspace_path=dir_a),
+                make_detail(status="blocked", runs=[{"status": "running"}], workspace_path=dir_a),
             ]
             for detail in claimed_cases:
                 with self.subTest(detail=detail):
@@ -212,7 +227,7 @@ class TestKanbanTeamRunCheckCard(unittest.TestCase):
     def test_check_card_rejects_broken_payloads(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = str(Path(tmp).resolve())
-            valid = make_detail(status="ready", workspace_path=folder, events=[])
+            valid = make_detail(status="blocked", workspace_path=folder)
 
             broken_details = [
                 None,
@@ -235,7 +250,7 @@ class TestKanbanTeamRunCheckCard(unittest.TestCase):
                     with self.assertRaises((ValueError, TypeError)):
                         self.mod.check_card(bad, "t_abc123", folder, {})
 
-            detail_with_parent = make_detail(status="ready", workspace_path=folder, events=[], parents=["t_0001"])
+            detail_with_parent = make_detail(status="blocked", workspace_path=folder, parents=["t_0001"])
             for bad_parents_map in (None, [], "bad"):
                 with self.subTest(bad_parents_map=bad_parents_map):
                     with self.assertRaises((ValueError, TypeError)):
@@ -284,8 +299,10 @@ class FakeTeamRunRuntime:
         if exe == self.hc_exe:
             sub = cmd[1] if len(cmd) > 1 else ""
             if sub == "ls":
+                summary = [{k: v for k, v in term.items() if k not in ("foreground", "pid")}
+                           for term in self.terminals.values()]
                 return subprocess.CompletedProcess(
-                    cmd, 0, stdout=json.dumps({"terminals": list(self.terminals.values())}), stderr=""
+                    cmd, 0, stdout=json.dumps({"terminals": summary}), stderr=""
                 )
             if sub == "get" and len(cmd) >= 3:
                 term = self.terminals.get(cmd[2])
@@ -447,6 +464,7 @@ class TestKanbanTeamRunIntegration(unittest.TestCase):
                         "name": by_role[role]["name"],
                         "labels": {"personal.worker-name": entry["display_name"]},
                         "cwd": proj,
+                        "foreground": {"pid": pid, "cwd": proj},
                         "keep": True,
                         "die_with_parent": False,
                         "status": {"app": "agy" if entry["cli"] == "agy" else "hermes", "state": "idle"},
@@ -512,7 +530,6 @@ class TestKanbanTeamRunIntegration(unittest.TestCase):
         )
         card_a["task"]["title"] = "SECRET RAW TITLE DO NOT LEAK"
         card_a["task"]["body"] = "RAW BODY SECRET"
-        card_a["comments"] = []
         card_parent = make_detail(
             task_id="t_0001",
             status="done",
@@ -553,6 +570,37 @@ class TestKanbanTeamRunIntegration(unittest.TestCase):
             agy_exe=env["agy_exe"],
             wrapper_path=env["wrapper_path"],
         )
+
+    def test_run_card_checks_recovered_worker_workspace_and_live_resume_owner(self):
+        for correct_workspace, correct_owner in ((True, True), (False, True), (True, False), (None, True)):
+            with self.subTest(workspace=correct_workspace, owner=correct_owner), tempfile.TemporaryDirectory() as tmp:
+                env = self._build_env(tmp)
+                athena = next(t for t in env["terminals"] if t["address"] == "w-athena")
+                outside = Path(tmp) / "old-launch"
+                outside.mkdir()
+                athena["cwd"] = str(outside) if correct_workspace else env["proj"]
+                athena["foreground"] = {"cwd": env["proj"] if correct_workspace else str(outside), "pid": athena["pid"]}
+                if correct_workspace is None:
+                    del athena["foreground"]["cwd"]
+                if not correct_owner:
+                    path = Path(env["reg_path"])
+                    saved = json.loads(path.read_text(encoding="utf-8"))
+                    pid = str(athena["pid"])
+                    saved["terminals"][pid]["resume"]["words"][pid]["record"]["owner"]["pid"] = 9999
+                    path.write_text(json.dumps(saved), encoding="utf-8")
+                rt = FakeTeamRunRuntime(
+                    spaces=env["spaces"], terminals=env["terminals"], boards=env["boards"], cards=env["cards"],
+                    hc_exe=env["hc_exe"], herdr_app_exe=env["herdr_app_exe"], hermes_exe=env["hermes_exe"],
+                )
+                if correct_workspace and correct_owner:
+                    self.assertEqual(self._call_run_card(env, rt)["status"], "delivered")
+                    self.assertEqual(len(rt.sent), 1)
+                else:
+                    message = "workspace" if not correct_workspace else "owner"
+                    with self.assertRaisesRegex(ValueError, message):
+                        self._call_run_card(env, rt)
+                    self.assertFalse(rt.sent)
+                    self.assertFalse(any("comment" in cmd for cmd in rt.commands))
 
     def test_run_card_happy_path_cli_exact_idle_target_safe_prompt_and_duplicate_rejection(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -604,13 +652,18 @@ class TestKanbanTeamRunIntegration(unittest.TestCase):
             self.assertIn(env["proj"], prompt)
             self.assertIn("w-athena", prompt)
             self.assertIn("w-atlas", prompt)
-            self.assertIn("[herdr-team:worker] role=<role> address=<address>", prompt)
+            handoff_id = res["handoff_id"]
+            self.assertIn(f"[herdr-team:worker] id={handoff_id} role=<role> address=<address> turn=<turn>", prompt)
+            self.assertIn("[herdr-flow:attention]", prompt)
+            self.assertIn("one primary owner", prompt)
+            self.assertIn("independent read-only review", prompt)
+            self.assertIn("Do not start another card", prompt)
             self.assertIn("hc get <address> --json", prompt)
             self.assertIn("never launch new workers", prompt.lower())
             self.assertNotIn("SECRET RAW TITLE DO NOT LEAK", prompt)
             self.assertNotIn("RAW BODY SECRET", prompt)
 
-            comments = res["detail"]["comments"]
+            comments = res["detail"]["comments"][1:]
             self.assertEqual(len(comments), 2)
             self.assertEqual(comments[0]["author"], "herdr-team")
             self.assertIn("[herdr-team:reserved]", comments[0]["body"])
@@ -782,7 +835,7 @@ class TestKanbanTeamRunIntegration(unittest.TestCase):
         # 3. Marker pairing: [herdr-team:worker] allowed, unpaired/arbitrary markers rejected, open reserved blocks retry.
         with tempfile.TemporaryDirectory() as tmp:
             env = self._build_env(tmp)
-            env["cards"]["t_a1b2c3"]["comments"] = [
+            env["cards"]["t_a1b2c3"]["comments"] += [
                 {"id": "c_0", "author": "herdr-team", "body": "[herdr-team:reserved] id=abcd1234"},
                 {"id": "c_1", "author": "herdr-team", "body": "[herdr-team:refused] id=abcd1234"},
                 {"id": "c_2", "author": "herdr-team", "body": "[herdr-team:worker] role=Athena address=w-athena"},

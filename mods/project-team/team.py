@@ -168,7 +168,7 @@ def _detect_role(child):
 def _child_workspace(child):
     foreground = child.get("foreground")
     fg_cwd = foreground.get("cwd") if isinstance(foreground, dict) else None
-    for candidate in (child.get("cwd"), fg_cwd, child.get("workspace"), child.get("workspace_path")):
+    for candidate in (fg_cwd, child.get("cwd"), child.get("workspace"), child.get("workspace_path")):
         if isinstance(candidate, (str, os.PathLike)) and str(candidate).strip():
             return candidate
     return None

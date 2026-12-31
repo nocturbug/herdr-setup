@@ -32,28 +32,44 @@ export function teamHandoff(detail) {
   let worker = null;
   for (const c of detail?.comments ?? []) {
     if (c?.author !== 'herdr-team' || typeof c.body !== 'string') continue;
-    const match = /^\[herdr-team:(reserved|delivered|uncertain|refused)\]\s+id=([0-9a-f]+)\b/.exec(c.body);
-    if (match && !['delivered', 'uncertain'].includes(phase)) {
-      if (match[1] === 'reserved' && !id) {
-        id = match[2];
-        phase = 'reserved';
-      } else if (id && id === match[2]) {
-        phase = match[1];
-        if (phase === 'refused') id = null;
+    const resolution = /^\[herdr-team:no-input\] id=([0-9a-f]{8,})[ \t]+\S/.exec(c.body);
+    if (resolution?.[1] === id && phase === 'uncertain' && !worker) {
+      id = null;
+      phase = null;
+      continue;
+    }
+    const match = /^\[herdr-team:(reserved|delivered|uncertain|refused)\] id=([0-9a-f]{8,})\b/.exec(c.body);
+    if (match?.[1] === 'reserved' && !id) {
+      id = match[2];
+      phase = 'reserved';
+    } else if (match && id === match[2] && phase === 'reserved') {
+      if (match[1] === 'delivered' || match[1] === 'uncertain') phase = match[1];
+      if (match[1] === 'refused' && !worker) {
+        phase = 'refused';
+        id = null;
       }
     }
-    const routed = /^\[herdr-team:worker\] role=(Athena|Hephaestus|Themis|Argus|Atlas) address=(t[a-z0-9]+)\b/.exec(c.body);
-    if (routed && id) worker = `${routed[1]} · ${routed[2]}`;
+    const routed = /^\[herdr-team:worker\] (?:id=([0-9a-f]{8,}) )?role=(Athena|Hephaestus|Themis|Argus|Atlas) address=(t[a-z0-9]+)\b/.exec(c.body);
+    if (routed && id && (!routed[1] || routed[1] === id)) worker ??= `${routed[2]} · ${routed[3]}`;
   }
   return { locked: ['reserved', 'delivered', 'uncertain'].includes(phase), phase, worker };
 }
 
+/** @param {string} status @returns {keyof typeof LANES | null} */
 export function laneFor(status) {
   if (typeof status !== 'string') return null;
-  return Object.keys(LANES).find((lane) => LANES[lane].includes(status)) ?? null;
+  return /** @type {(keyof typeof LANES)[]} */ (Object.keys(LANES)).find((lane) => LANES[lane].includes(status)) ?? null;
 }
 
-export function groupTasksByLane(tasks = []) {
+/** @typedef {{state: string, reason?: string | null, worker?: string | null}} ManualCardState */
+/** @type {Record<string, keyof typeof LANES>} */
+const MANUAL_LANES = Object.freeze({
+  backlog: 'backlog', ready: 'ready', reserved: 'ready', delivered: 'ready',
+  accepted: 'running', working: 'running', review: 'running', attention: 'attention', uncertain: 'attention',
+});
+
+/** @param {{id: string, status: string}[]} tasks @param {Record<string, ManualCardState>} flow */
+export function groupTasksByLane(tasks = [], flow = {}) {
   const lanes = {
     backlog: [],
     ready: [],
@@ -66,7 +82,7 @@ export function groupTasksByLane(tasks = []) {
   for (const task of tasks ?? []) {
     if (!task || typeof task !== 'object') continue;
     if (task.status === 'archived') continue;
-    const lane = laneFor(task.status);
+    const lane = (task.status === 'blocked' && MANUAL_LANES[flow[task.id]?.state ?? '']) || laneFor(task.status);
     if (lane) {
       lanes[lane].push(task);
     } else {

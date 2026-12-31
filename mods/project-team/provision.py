@@ -477,7 +477,8 @@ def _verify_existing_worker(
         raise ValueError(f"existing worker {role} failed parent/live check")
     if fresh.get("keep") is not True or fresh.get("die_with_parent") is not False:
         raise ValueError(f"existing worker {role} failed lifecycle flag check")
-    if not _same_existing_dir(team._child_workspace(fresh), target_key):
+    foreground = fresh.get("foreground")
+    if not isinstance(foreground, dict) or not _same_existing_dir(foreground.get("cwd"), target_key):
         raise ValueError(f"existing worker {role} workspace mismatch")
 
     engine = team._canonical_engine(fresh)
@@ -494,6 +495,7 @@ def _verify_existing_worker(
         raise ValueError(f"existing worker {role} label mismatch")
 
     db_row = _verify_resume_record(entry, addr, target, registry_by_addr, db_path, wrapper_path, agy_exe)
+    _verify_owner_pid(registry_by_addr[addr], fresh)
     if db_row is not None and db_row.get("model") != entry["model"]:
         raise ValueError(f"existing worker {role} model mismatch")
 
@@ -540,7 +542,16 @@ def _inspect_context(
     if not isinstance(boards, list):
         raise ValueError("invalid boards list payload")
 
-    scope = team.plan_scope(space_id, parent, target, boards, terminals, bound=None, bindings=filtered_bindings)
+    # hc ls omits foreground.cwd and PID. Use the address's resume record only to plan;
+    # reuse still requires hc get, a matching live owner and the saved session.
+    candidates = []
+    for term in terminals:
+        if isinstance(term, dict) and term.get("parent") == parent:
+            reg = registry_by_addr.get(term.get("address"))
+            if reg and reg["state"] == "live":
+                term = {**term, "cwd": reg["owner_cwd"]}
+        candidates.append(term)
+    scope = team.plan_scope(space_id, parent, target, boards, candidates, bound=None, bindings=filtered_bindings)
     board_slug = scope["board"]
     board_exists = any(
         isinstance(b, dict)

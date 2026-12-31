@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { Button, v_flex, h_flex, ScrollHandle, InputState, Input, TextareaState, Textarea } from "gpui-base";
+import { Button, v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
 import {
   spaces,
   checking,
@@ -34,22 +34,15 @@ import {
   workspaceMatchesSpace,
 } from "./model.js";
 import {
-  assignTask,
-  commentTask,
-  createBacklogTask,
   createBoard,
-  editTask,
   hermesCliPath,
-  listAssignees,
   listBoards,
-  listTasks,
-  getRunActivity,
+  getBoardActivity,
   showTask,
   runTeamTask,
-  unblockTask,
 } from "./client.js";
 
-const POLL_INTERVAL_MS = 20_000;
+const POLL_INTERVAL_MS = 1_000;
 
 const LANE_DEFS = [
   { id: "backlog", title: "Backlog" },
@@ -59,6 +52,7 @@ const LANE_DEFS = [
   { id: "done", title: "Done" },
 ];
 
+/** @type {Record<string, string>} */
 const STATUS_DISPLAY = {
   triage: "Triage",
   todo: "Todo",
@@ -71,9 +65,6 @@ const STATUS_DISPLAY = {
   archived: "Archived",
 };
 
-// Module-private handoff between dialog overlays and the active Kanban tab; never stored in shared/storage.
-let pendingDetailHandoff = null;
-
 function runningTaskActivity(task, runActivity) {
   if (task?.status !== "running") return null;
   if (!task?.id || !runActivity || typeof runActivity !== "object") return "unverified";
@@ -82,7 +73,15 @@ function runningTaskActivity(task, runActivity) {
   return "unverified";
 }
 
-function formatStatusLabel(task, runActivity) {
+/** @type {Record<string, string>} */
+const TEAM_STATUS = {
+  backlog: "Backlog", ready: "Ready", reserved: "Delivery pending", delivered: "Awaiting worker",
+  accepted: "In progress", working: "In progress", review: "Under review", attention: "Needs attention", uncertain: "Delivery unverified",
+};
+
+/** @param {{id: string, status: string}} task @param {Record<string, string>} runActivity @param {import('./model.js').ManualCardState | null | undefined} manual */
+function formatStatusLabel(task, runActivity, manual) {
+  if (manual) return TEAM_STATUS[manual.state] ?? "Unverified";
   const activity = runningTaskActivity(task, runActivity);
   if (activity === "running") return "Running";
   if (activity === "paused") return "Paused";
@@ -122,26 +121,28 @@ export default class Kanban extends View {
     this.handle = cx.focus_handle();
     this.detailScroll = ScrollHandle.new();
     this.inFlightGen = null;
+    this.manualRefresh = false;
     this.detailInFlight = false;
+    this.detailRefreshPending = false;
     this.mutating = false;
     this.generation = 0;
     this.scopeGeneration = 0;
     this.detailGeneration = 0;
     this.renderedScopeKey = "";
+    /** @type {{slug: string, default_workdir?: string|null}|null} */
+    this.boundBoard = null;
     this.boards = [];
     this.boardsLoaded = false;
     this.boardsLoading = false;
     this.showBoardPicker = false;
+    /** @type {import('./client.js').BoardCard[]} */
     this.tasks = [];
     this.tasksLoaded = false;
     this.runActivity = {};
+    /** @type {Record<string, import('./model.js').ManualCardState>} */
+    this.teamFlow = {};
     this.selectedTaskId = null;
     this.detail = null;
-    this.assignees = [];
-    this.assigneesLoaded = false;
-    this.confirmUnblock = false;
-    this.assignPickerOpen = false;
-    this.selectedAssignee = null;
     this.error = null;
     this.actionError = null;
     this.narrowLane = "backlog";
@@ -157,39 +158,15 @@ export default class Kanban extends View {
           cx.notify();
         } else if (cmd === "new-board") {
           if (this.isBoardVisible() && !this.mutating) {
-            this.openTaskOverlay("new-board");
+            this.openNewBoard();
             cx.notify();
           }
-        } else if (cmd === "new-task") {
-          if (this.canLoadBoard() && this.boardsLoaded && !this.mutating) {
-            const { board } = this.activeScope();
-            const boardMeta = this.boards.find((b) => b.slug === board) ?? null;
-            if (boardWorkspace(boardMeta)) {
-              this.openTaskOverlay("new-task");
-              cx.notify();
-            }
-          }
         } else if (cmd === "refresh") {
-          const handoff = pendingDetailHandoff;
-          pendingDetailHandoff = null;
           const active = this.activeScope();
           const nextKey = active.space ? `${active.space.id}::${active.board ?? ""}` : "";
-          if (nextKey !== this.renderedScopeKey) {
-            this.resetForScope(nextKey);
-          }
-          if (handoff && active.space && handoff.spaceId === active.spaceId && handoff.board === active.board) {
-            if (handoff.detail?.task?.id) {
-              this.selectedTaskId = handoff.detail.task.id;
-              this.detail = handoff.detail;
-            } else if (handoff.taskId) {
-              this.selectedTaskId = handoff.taskId;
-            }
-            if (handoff.notice) {
-              this.actionError = handoff.notice;
-            }
-          }
-          this.refreshBoards(cx);
-          this.refreshTasks(cx);
+          if (nextKey !== this.renderedScopeKey) this.resetForScope(nextKey);
+          if (this.showBoardPicker) this.refreshBoards(cx);
+          this.refreshTasks(cx, { manual: true });
           cx.notify();
         }
       }
@@ -197,14 +174,10 @@ export default class Kanban extends View {
 
     this.handle.focus();
 
-    if (this.isBoardVisible()) {
-      this.refreshBoards(cx);
-      this.refreshTasks(cx);
-    }
+    if (this.canLoadBoard()) this.refreshTasks(cx);
 
     cx.timer.every(POLL_INTERVAL_MS, (cx) => {
       if (this.canLoadBoard() && !this.mutating) {
-        if (!this.boardsLoaded) this.refreshBoards(cx);
         this.refreshTasks(cx);
       }
     });
@@ -212,43 +185,16 @@ export default class Kanban extends View {
 
   initOverlay(p, cx) {
     const activeSpace = spaces().find((s) => s.active) ?? null;
-    const currentBoard = spaceBoardSlug(shared(BOARD_MAP_SHARED_KEY), activeSpace);
     this.overlayScope = {
       spaceId: typeof p?.spaceId === "string" ? p.spaceId : activeSpace?.id ?? null,
-      board: typeof p?.board === "string" ? p.board : currentBoard,
-      boardWorkdir: typeof p?.boardWorkdir === "string" ? p.boardWorkdir : "",
-      taskId: typeof p?.taskId === "string" ? p.taskId : null,
     };
     this.overlayFocus = cx.focus_handle();
     this.overlayState = {
       saving: false,
       error: null,
-      idempotencyKey: `herdr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     };
 
-    if (this.mode === "new-task" || this.mode === "edit-task") {
-      const titleInput = InputState.new({
-        placeholder: "Task title (single line, max 160 chars)",
-        value: typeof p?.title === "string" ? p.title : "",
-      });
-      const bodyInput = TextareaState.new({
-        placeholder: "Description / notes (optional)",
-        value: typeof p?.body === "string" ? p.body : "",
-        rows: 4,
-      });
-      bodyInput.set_soft_wrap(true);
-      this.overlayInputs = { title: titleInput, body: bodyInput };
-      if (!checking()) titleInput.focus();
-    } else if (this.mode === "comment-task") {
-      const textInput = TextareaState.new({
-        placeholder: "Comment text",
-        value: "",
-        rows: 4,
-      });
-      textInput.set_soft_wrap(true);
-      this.overlayInputs = { text: textInput };
-      if (!checking()) textInput.focus();
-    } else if (this.mode === "new-board") {
+    if (this.mode === "new-board") {
       const slugInput = InputState.new({
         placeholder: "board-slug (lowercase kebab-case)",
         value: "",
@@ -310,8 +256,11 @@ export default class Kanban extends View {
 
   resetForScope(scopeKey) {
     this.renderedScopeKey = scopeKey;
+    this.boundBoard = null;
     this.inFlightGen = null;
+    this.manualRefresh = false;
     this.detailInFlight = false;
+    this.detailRefreshPending = false;
     this.mutating = false;
     this.generation += 1;
     this.scopeGeneration += 1;
@@ -319,13 +268,9 @@ export default class Kanban extends View {
     this.tasks = [];
     this.tasksLoaded = false;
     this.runActivity = {};
+    this.teamFlow = {};
     this.selectedTaskId = null;
     this.detail = null;
-    this.assignees = [];
-    this.assigneesLoaded = false;
-    this.confirmUnblock = false;
-    this.assignPickerOpen = false;
-    this.selectedAssignee = null;
     this.error = null;
     this.actionError = null;
   }
@@ -371,84 +316,53 @@ export default class Kanban extends View {
     });
   }
 
-  refreshTasks(cx, { force = false } = {}) {
+  /** @param {import('gpui-kit').Context} cx */
+  refreshTasks(cx, { force = false, manual = false } = {}) {
     if (checking()) return;
     if (this.mutating && !force) return;
     const scope = this.activeScope();
     if (!scope.space || !canAccessBoard(scope.space, scope.board)) return;
-    if (this.inFlightGen === this.generation) return;
-
-    const path = this.cliPath();
-    if (!path) {
-      this.error = "Hermes CLI path is unavailable";
-      cx.notify();
+    const key = `${scope.spaceId}::${scope.board}`;
+    if (this.renderedScopeKey !== key) this.resetForScope(key);
+    if (this.inFlightGen === this.generation) {
+      if (manual) {
+        this.manualRefresh = true;
+        cx.notify();
+      }
       return;
     }
 
     const req = { spaceId: scope.spaceId, board: scope.board, generation: ++this.generation };
-    this.renderedScopeKey = `${scope.spaceId}::${scope.board ?? ""}`;
     this.inFlightGen = req.generation;
-    this.runActivity = {};
-    this.error = null;
+    this.manualRefresh = manual;
     cx.notify();
 
     cx.spawn(async (cx) => {
       try {
-        const list = await listTasks({
-          space: scope.space,
-          board: scope.board,
-          exec,
-          hermesPath: path,
+        const root = String(appHome() ?? "").replace(/[\\/]+$/, "");
+        const cfg = JSON.parse(await readTextFile(`${root}/mods/project-team/config.local.json`));
+        if (!isCurrentRequest(this.activeScope(), req)) return;
+        const { board: boardMeta, tasks: list, activity, flow } = await getBoardActivity({
+          space: scope.space, board: scope.board,
+          appRoot: root, python: cfg?.python, exec,
         });
         if (!isCurrentRequest(this.activeScope(), req)) return;
+        const selectedChanged = this.selectedTaskId && (
+          JSON.stringify(this.tasks.find(t => t.id === this.selectedTaskId)) !== JSON.stringify(list.find(t => t.id === this.selectedTaskId))
+          || JSON.stringify(this.teamFlow[this.selectedTaskId]) !== JSON.stringify(flow[this.selectedTaskId])
+        );
         this.tasks = list;
-        this.tasksLoaded = true;
-        this.runActivity = {};
+        this.boundBoard = boardMeta;
         this.error = null;
-
+        this.tasksLoaded = true;
+        this.runActivity = activity;
+        this.teamFlow = flow;
         if (this.selectedTaskId && !list.some((t) => t.id === this.selectedTaskId)) {
           this.selectedTaskId = null;
           this.detail = null;
-        }
-
-        const runningIds = list
-          .filter((item) => item?.status === "running" && typeof item?.id === "string")
-          .map((item) => item.id);
-        if (runningIds.length > 0) {
-          try {
-            let boardMeta = this.boards.find((b) => b.slug === scope.board) ?? null;
-            if (!boardMeta?.db_path) {
-              const boards = await listBoards({ exec, hermesPath: path });
-              if (!isCurrentRequest(this.activeScope(), req)) return;
-              if (!this.boardsLoaded) {
-                this.boards = boards;
-                this.boardsLoaded = true;
-              }
-              boardMeta = boards.find((b) => b.slug === scope.board) ?? null;
-            }
-            const dbPath = typeof boardMeta?.db_path === "string" ? boardMeta.db_path : "";
-            if (dbPath) {
-              const root = String(appHome() ?? "").replace(/[\\/]+$/, "");
-              const cfg = JSON.parse(await readTextFile(`${root}/mods/project-team/config.local.json`));
-              if (!isCurrentRequest(this.activeScope(), req)) return;
-              const activity = await getRunActivity({
-                space: scope.space,
-                board: scope.board,
-                dbPath,
-                taskIds: runningIds,
-                appRoot: root,
-                python: cfg?.python,
-                exec,
-                timeoutMs: 4000,
-              });
-              if (!isCurrentRequest(this.activeScope(), req)) return;
-              this.runActivity = activity;
-            }
-          } catch {
-            if (isCurrentRequest(this.activeScope(), req)) {
-              this.runActivity = {};
-            }
-          }
+        } else if (this.selectedTaskId && (force || this.manualRefresh || selectedChanged || !this.detail)) {
+          if (!this.detailInFlight) this.loadTaskDetail(this.selectedTaskId, cx);
+          else if (force || this.manualRefresh || selectedChanged) this.detailRefreshPending = true;
         }
       } catch (err) {
         if (!isCurrentRequest(this.activeScope(), req)) return;
@@ -457,14 +371,12 @@ export default class Kanban extends View {
       } finally {
         if (this.inFlightGen === req.generation) {
           this.inFlightGen = null;
+          this.manualRefresh = false;
         }
         cx.notify();
       }
     });
 
-    if (this.selectedTaskId) {
-      this.loadTaskDetail(this.selectedTaskId, cx);
-    }
   }
 
   loadTaskDetail(id, cx) {
@@ -476,7 +388,7 @@ export default class Kanban extends View {
 
     const req = { spaceId: scope.spaceId, board: scope.board, generation: ++this.detailGeneration };
     this.detailInFlight = true;
-    this.actionError = null;
+    this.detailRefreshPending = false;
     cx.notify();
 
     cx.spawn(async (cx) => {
@@ -513,6 +425,11 @@ export default class Kanban extends View {
       } finally {
         if (this.detailGeneration === req.generation) {
           this.detailInFlight = false;
+          const cur = this.activeScope();
+          if (this.detailRefreshPending && !this.mutating && this.selectedTaskId === id
+            && cur.spaceId === req.spaceId && cur.board === req.board) {
+            this.loadTaskDetail(id, cx);
+          }
         }
         cx.notify();
       }
@@ -538,60 +455,27 @@ export default class Kanban extends View {
     this.resetForScope(`${space.id}::${valid}`);
     this.showBoardPicker = false;
     cx.notify();
-    this.refreshBoards(cx);
     this.refreshTasks(cx);
   }
 
-  loadAssignees(cx) {
-    if (checking()) return;
-    const scope = this.activeScope();
-    if (!scope.space || !canAccessBoard(scope.space, scope.board)) return;
-    const path = this.cliPath();
-    if (!path) return;
-
-    const req = { spaceId: scope.spaceId, board: scope.board, generation: this.generation };
-    cx.spawn(async (cx) => {
-      try {
-        const profiles = await listAssignees({
-          space: scope.space,
-          board: scope.board,
-          exec,
-          hermesPath: path,
-        });
-        if (!isCurrentRequest(this.activeScope(), req)) return;
-        this.assignees = profiles;
-        this.assigneesLoaded = true;
-        if (profiles.length && !profiles.includes(this.selectedAssignee)) {
-          this.selectedAssignee = profiles[0];
-        }
-      } catch (err) {
-        if (isCurrentRequest(this.activeScope(), req)) {
-          this.actionError = String(err?.message || "Failed to load assignee profiles");
-        }
-      } finally {
-        cx.notify();
-      }
-    });
-  }
-
   runMutation(task, boardWorkdir, label, fn, cx) {
-    if (checking() || this.mutating) return;
+    if (checking() || this.error || this.mutating || this.selectedTaskId !== task.id || this.teamFlow?.[task.id]?.state !== "ready") return;
     const scope = this.activeScope();
     if (!scope.space || !canAccessBoard(scope.space, scope.board)) return;
-    if (!this.boardsLoaded || !boardWorkdir || !workspaceMatchesSpace(task, boardWorkdir)) {
+    if (!boardWorkdir || !workspaceMatchesSpace(task, boardWorkdir)) {
       this.actionError = `Workspace mismatch: ${label} via Hermes CLI or dashboard.`;
       cx.notify();
       return;
     }
-    const path = this.cliPath();
-    if (!path) return;
-
     const req = {
       spaceId: scope.spaceId,
       board: scope.board,
       scopeGeneration: this.scopeGeneration,
       taskId: task.id,
     };
+    // A pre-delivery detail response cannot overwrite the returned handoff.
+    this.detailGeneration += 1;
+    this.detailInFlight = false;
     this.mutating = true;
     this.actionError = null;
     cx.notify();
@@ -599,69 +483,52 @@ export default class Kanban extends View {
     cx.spawn(async (cx) => {
       let shouldRefresh = false;
       try {
-        const res = await fn(scope, path);
+        const res = await fn(scope);
         const cur = this.activeScope();
         if (!cur.space || cur.spaceId !== req.spaceId || cur.board !== req.board || this.scopeGeneration !== req.scopeGeneration) {
           return;
         }
-        this.confirmUnblock = false;
-        this.assignPickerOpen = false;
         if (this.selectedTaskId === req.taskId) {
-          if (res.readbackVerified) {
-            this.detail = res;
-          } else if (res.writeAcknowledged) {
-            this.actionError = `${label} saved; readback failed — click Refresh to confirm.`;
-          }
+          this.detail = res;
         }
         shouldRefresh = true;
       } catch (err) {
         const cur = this.activeScope();
         if (cur.space && cur.spaceId === req.spaceId && cur.board === req.board && this.scopeGeneration === req.scopeGeneration) {
-          if (label === "Run task" && this.selectedTaskId === req.taskId) {
+          if (this.selectedTaskId === req.taskId) {
             // Delivery may have been recorded even if the helper timed out. Require fresh detail before another action.
             this.detail = null;
             this.detailGeneration += 1;
             this.detailInFlight = false;
+            this.actionError = err instanceof Error ? err.message : "Could not run this card";
           }
-          this.actionError = String(err?.message || `Failed to ${label} task`);
         }
       } finally {
-        this.mutating = false;
-        if (shouldRefresh) {
-          this.refreshTasks(cx, { force: true });
+        if (this.scopeGeneration === req.scopeGeneration) {
+          this.mutating = false;
+          if (shouldRefresh) this.refreshTasks(cx, { force: true });
         }
         cx.notify();
       }
     });
   }
 
-  openTaskOverlay(mode, extra = {}) {
+  openNewBoard() {
     if (checking()) return;
-    const { space, spaceId, board } = this.activeScope();
+    const { space, spaceId } = this.activeScope();
     if (!space) return;
-    const boardMeta = this.boards.find((b) => b.slug === board) ?? null;
     openOverlay({
       mod: "kanban",
       kind: "dialog",
       modal: true,
       width: 500,
-      height: mode === "comment-task" ? 290 : 390,
-      props: {
-        mode,
-        spaceId,
-        board,
-        boardWorkdir: boardWorkspace(boardMeta) ?? "",
-        ...extra,
-      },
+      height: 390,
+      props: { mode: "new-board", spaceId },
     });
   }
 
   overlayScopeChanged() {
-    const activeSpace = spaces().find((s) => s.active) ?? null;
-    if (!activeSpace || activeSpace.id !== this.overlayScope.spaceId) return true;
-    if (this.mode === "new-board") return false;
-    const currentBoard = spaceBoardSlug(shared(BOARD_MAP_SHARED_KEY), activeSpace);
-    return currentBoard !== this.overlayScope.board;
+    return spaces().find((s) => s.active)?.id !== this.overlayScope.spaceId;
   }
 
   pickNewBoardFolder(cx) {
@@ -679,7 +546,7 @@ export default class Kanban extends View {
   }
 
   submitOverlay(cx) {
-    if (checking() || this.overlayState.saving || this.overlayScopeChanged() || !this.overlayInputs) return;
+    if (checking() || this.mode !== "new-board" || this.overlayState.saving || this.overlayScopeChanged() || !this.overlayInputs) return;
     const targetScope = { ...this.overlayScope };
     const targetSpace = spaces().find((s) => s.id === targetScope.spaceId && isLocalScope(s)) ?? null;
     if (!targetSpace) {
@@ -735,112 +602,6 @@ export default class Kanban extends View {
           return;
         }
 
-        if (this.mode === "new-task") {
-          if (!isAbsoluteWorkspacePath(targetScope.boardWorkdir)) {
-            throw new Error("Board default_workdir must be configured before creating tasks");
-          }
-          const title = this.overlayInputs.title.value();
-          const body = this.overlayInputs.body.value();
-          const created = await createBacklogTask({
-            space: targetSpace,
-            board: targetScope.board,
-            title,
-            body,
-            idempotencyKey: this.overlayState.idempotencyKey,
-            workspaceDir: targetScope.boardWorkdir,
-            exec,
-            hermesPath: path,
-          });
-          let detail = null;
-          let notice = null;
-          try {
-            detail = await showTask({
-              space: targetSpace,
-              board: targetScope.board,
-              taskId: created.id,
-              exec,
-              hermesPath: path,
-            });
-          } catch {
-            notice = "Task created; readback failed — click Refresh to confirm.";
-          }
-          if (!this.overlayInputs) return;
-          if (this.overlayScopeChanged()) {
-            this.overlayState.saving = false;
-            this.overlayState.error = "Space or board changed; handoff skipped for stale view.";
-            cx.notify();
-            return;
-          }
-          pendingDetailHandoff = {
-            spaceId: targetSpace.id,
-            board: targetScope.board,
-            taskId: created.id,
-            detail,
-            notice,
-          };
-          this.closeCurrentOverlay();
-          run("kanban.refresh");
-          return;
-        }
-
-        if (this.mode === "edit-task") {
-          const title = this.overlayInputs.title.value();
-          const body = this.overlayInputs.body.value();
-          const res = await editTask({
-            space: targetSpace,
-            board: targetScope.board,
-            taskId: targetScope.taskId,
-            title,
-            body,
-            exec,
-            hermesPath: path,
-          });
-          if (!this.overlayInputs) return;
-          if (this.overlayScopeChanged()) {
-            this.overlayState.saving = false;
-            this.overlayState.error = "Space or board changed; handoff skipped for stale view.";
-            cx.notify();
-            return;
-          }
-          pendingDetailHandoff = {
-            spaceId: targetSpace.id,
-            board: targetScope.board,
-            taskId: targetScope.taskId,
-            detail: res.readbackVerified ? res : null,
-            notice: res.readbackVerified ? null : "Task updated; readback failed — click Refresh to confirm.",
-          };
-          this.closeCurrentOverlay();
-          run("kanban.refresh");
-          return;
-        }
-
-        if (this.mode === "comment-task") {
-          const text = this.overlayInputs.text.value();
-          const res = await commentTask({
-            space: targetSpace,
-            board: targetScope.board,
-            taskId: targetScope.taskId,
-            text,
-            exec,
-            hermesPath: path,
-          });
-          if (!this.overlayInputs) return;
-          if (this.overlayScopeChanged()) {
-            this.overlayState.saving = false;
-            this.overlayState.error = "Space or board changed; handoff skipped for stale view.";
-            cx.notify();
-            return;
-          }
-          pendingDetailHandoff = {
-            spaceId: targetSpace.id,
-            board: targetScope.board,
-            taskId: targetScope.taskId,
-            detail: res.readbackVerified ? res : null,
-            notice: res.readbackVerified ? null : "Comment saved; readback failed — click Refresh to confirm.",
-          };
-          this.closeCurrentOverlay();
-          run("kanban.refresh");
-        }
       } catch (err) {
         if (!this.overlayInputs) return;
         this.overlayState.saving = false;
@@ -854,13 +615,7 @@ export default class Kanban extends View {
     const t = theme();
     const changed = this.overlayScopeChanged();
     const state = this.overlayState;
-    const heading = this.mode === "new-board"
-      ? "New Kanban board"
-      : this.mode === "new-task"
-        ? "New task (Blocked)"
-        : this.mode === "edit-task"
-          ? `Edit task ${this.overlayScope.taskId ?? ""}`
-          : `Comment on ${this.overlayScope.taskId ?? ""}`;
+    if (this.mode !== "new-board") return div();
 
     return v_flex()
       .id("kanban-overlay")
@@ -881,7 +636,7 @@ export default class Kanban extends View {
         h_flex()
           .items_center()
           .justify_between()
-          .child(div().text_size(14).font_semibold().child(heading))
+          .child(div().text_size(14).font_semibold().child("New Kanban board"))
           .child(
             Button.new("kanban-overlay-close")
               .px(6)
@@ -893,14 +648,6 @@ export default class Kanban extends View {
               .on_click(() => this.closeCurrentOverlay())
               .child("✕"),
           ),
-      )
-      .when(this.mode === "new-task", (el) =>
-        el.child(
-          div()
-            .text_size(11)
-            .text_color(t.muted)
-            .child(`Board: ${this.overlayScope.board} · Workspace: ${this.overlayScope.boardWorkdir || "(none)"} · Initial status: Blocked (local-only)`),
-        ),
       )
       .when(this.mode === "new-board", (el) =>
         el
@@ -928,18 +675,6 @@ export default class Kanban extends View {
           .child(Input.new(this.overlayInputs.workdir).h(32).px(10).rounded(6).border_1().border_color(t.input).bg(t.background).text_color(t.foreground))
           .child(div().text_size(11.5).font_medium().child("Display name (optional)"))
           .child(Input.new(this.overlayInputs.name).h(32).px(10).rounded(6).border_1().border_color(t.input).bg(t.background).text_color(t.foreground)),
-      )
-      .when(this.mode === "new-task" || this.mode === "edit-task", (el) =>
-        el
-          .child(div().text_size(11.5).font_medium().child("Title"))
-          .child(Input.new(this.overlayInputs.title).h(32).px(10).rounded(6).border_1().border_color(t.input).bg(t.background).text_color(t.foreground))
-          .child(div().text_size(11.5).font_medium().child("Description"))
-          .child(Textarea.new(this.overlayInputs.body).h(96).px(10).py(6).rounded(6).border_1().border_color(t.input).bg(t.background).text_color(t.foreground)),
-      )
-      .when(this.mode === "comment-task", (el) =>
-        el
-          .child(div().text_size(11.5).font_medium().child("Comment"))
-          .child(Textarea.new(this.overlayInputs.text).h(96).px(10).py(6).rounded(6).border_1().border_color(t.input).bg(t.background).text_color(t.foreground)),
       )
       .when(changed, (el) =>
         el.child(div().text_size(11).text_color(t.blocked).child("Space or board changed since opening. Close and reopen before saving.")),
@@ -984,7 +719,8 @@ export default class Kanban extends View {
 
   renderCard(t, task) {
     const selected = this.selectedTaskId === task.id;
-    const tone = statusTone(t, task, this.runActivity);
+    const manual = task.status === "blocked" ? this.teamFlow?.[task.id] : null;
+    const tone = manual?.state === "ready" ? t.accent : manual && manual.state !== "attention" ? t.muted : statusTone(t, task, this.runActivity);
     return Button.new(`kanban-card-${task.id}`)
       .selected(selected)
       .w_full()
@@ -997,8 +733,6 @@ export default class Kanban extends View {
       .focus((s) => s.border_1().border_color(t.accent))
       .on_click((_e, cx) => {
         this.selectedTaskId = task.id;
-        this.confirmUnblock = false;
-        this.assignPickerOpen = false;
         this.actionError = null;
         this.loadTaskDetail(task.id, cx);
       })
@@ -1012,9 +746,9 @@ export default class Kanban extends View {
               .items_center()
               .justify_between()
               .gap(6)
-              .child(div().text_size(10.5).text_color(tone).child(formatStatusLabel(task, this.runActivity)))
-              .when(Boolean(task.assignee), (el) =>
-                el.child(div().truncate().text_size(10.5).text_color(t.dim).child(`@${task.assignee}`)),
+              .child(div().text_size(10.5).text_color(tone).child(formatStatusLabel(task, this.runActivity, manual)))
+              .when(Boolean(manual?.worker || task.assignee), (el) =>
+                el.child(div().truncate().text_size(10.5).text_color(t.dim).child(manual?.worker || `@${task.assignee}`)),
               ),
           ),
       );
@@ -1022,18 +756,31 @@ export default class Kanban extends View {
 
   renderDetail(t, boardWorkdir) {
     const selectedDetail = this.detail?.task?.id === this.selectedTaskId ? this.detail : null;
-    const task = selectedDetail?.task ?? this.tasks.find((item) => item.id === this.selectedTaskId) ?? null;
+    const task = this.tasks.find((item) => item.id === this.selectedTaskId) ?? selectedDetail?.task ?? null;
     if (!task) return null;
 
-    const hasBoardWorkdir = this.boardsLoaded && Boolean(boardWorkdir);
+    const hasBoardWorkdir = Boolean(boardWorkdir);
     const wsOk = hasBoardWorkdir && workspaceMatchesSpace(task, boardWorkdir);
     const handoff = teamHandoff(selectedDetail);
-    const canUnblock = !!selectedDetail && !handoff.locked && (task.status === "blocked" || task.status === "scheduled");
-    const initialBlock = selectedDetail?.events?.filter((e) => e.kind === "blocked").at(-1)?.payload?.reason === "initial_status";
-    const eligibleStatus = task.status === "todo" || task.status === "ready"
-      || (task.status === "blocked" && initialBlock && selectedDetail?.runs?.length === 0);
-    const canRun = wsOk && !this.mutating && !this.detailInFlight && !!selectedDetail
-      && !handoff.locked && !task.assignee && !task.session_id && eligibleStatus;
+    const manual = task.status === "blocked" ? this.teamFlow?.[task.id] : null;
+    // Polling must not disable a loaded card; the delivery helper revalidates it before sending.
+    const canRun = wsOk && !this.error && !this.mutating && !!selectedDetail && manual?.state === "ready"
+      && !handoff.locked && !task.assignee;
+    const runNote = this.mutating ? null
+      : !wsOk ? null
+      : !selectedDetail ? this.actionError ? null : "Loading card details…"
+      : manual?.state === "backlog" ? manual.reason || "Waiting for scope review or approval."
+      : task.assignee ? "Owned by a Hermes profile; not a manual team card."
+      : manual?.state === "attention" ? manual.reason
+      : manual?.state === "review" ? manual.reason || "Awaiting review or verification."
+      : manual?.state === "accepted" ? "Worker accepted; current activity is not verified here."
+      : manual?.state === "working" ? manual.reason || "Implementation started; current activity is not verified here."
+      : handoff.worker ? `Recorded handoff: ${handoff.worker}`
+      : handoff.phase === "delivered" || manual?.state === "delivered" ? "Delivered to Hermes; awaiting worker acceptance."
+      : handoff.locked || manual?.state === "reserved" || manual?.state === "uncertain" ? "Delivery pending or uncertain. Check Hermes before retrying."
+      : task.status === "done" ? null
+      : !canRun ? "This card is not Ready for manual execution."
+      : null;
     const summaryText = task.result || selectedDetail?.latest_summary || null;
     const comments = selectedDetail?.comments ?? [];
     const runs = selectedDetail?.runs ?? [];
@@ -1066,8 +813,6 @@ export default class Kanban extends View {
               .on_click((_e, cx) => {
                 this.selectedTaskId = null;
                 this.detail = null;
-                this.confirmUnblock = false;
-                this.assignPickerOpen = false;
                 cx.notify();
               })
               .child("✕"),
@@ -1077,7 +822,7 @@ export default class Kanban extends View {
         div()
           .text_size(11)
           .text_color(statusTone(t, task, this.runActivity))
-          .child(`${task.id} · ${formatStatusLabel(task, this.runActivity)} · ${task.assignee ? `@${task.assignee}` : "Unassigned"}`),
+          .child(`${task.id} · ${formatStatusLabel(task, this.runActivity, manual)} · ${manual?.worker || handoff.worker || (task.assignee ? `@${task.assignee}` : "Unassigned")}`),
       )
       .child(
         div()
@@ -1086,10 +831,10 @@ export default class Kanban extends View {
           .text_color(wsOk ? t.dim : t.blocked)
           .child(`Task workspace: ${task.workspace_kind || "-"}${task.workspace_path ? ` (${task.workspace_path})` : ""}`),
       )
-      .when(!this.boardsLoaded, (el) =>
+      .when(!this.tasksLoaded && !hasBoardWorkdir, (el) =>
         el.child(div().text_size(10.5).text_color(t.dim).child("Loading board workspace metadata…")),
       )
-      .when(this.boardsLoaded && !boardWorkdir, (el) =>
+      .when(this.tasksLoaded && !boardWorkdir, (el) =>
         el.child(
           div()
             .p(6)
@@ -1097,7 +842,7 @@ export default class Kanban extends View {
             .bg(t.background)
             .text_size(10.5)
             .text_color(t.blocked)
-            .child("Board has no default_workdir configured (list/edit/comment only). Set via Hermes CLI to create, unblock, or assign."),
+            .child("Board workspace is not configured."),
         ),
       )
       .when(hasBoardWorkdir && !wsOk, (el) =>
@@ -1108,14 +853,18 @@ export default class Kanban extends View {
             .bg(t.background)
             .text_size(10.5)
             .text_color(t.blocked)
-            .child(`Task workspace does not match board workspace (${boardWorkdir}); release or assign via Hermes CLI or dashboard.`),
+            .child(`Task workspace does not match board workspace (${boardWorkdir}).`),
         ),
       )
       .child(
         Button.new("kanban-btn-run-team")
           .h(30).px(10).rounded(6).items_center()
-          .bg(canRun ? t.solid : t.raised)
-          .text_color(canRun ? t.solid_foreground : t.muted)
+          .bg(t.raised)
+          .border_1().border_color(canRun ? t.accent : t.border)
+          .text_color(canRun ? t.foreground : t.muted)
+          .when(canRun, (button) => button
+            .hover((s) => s.bg(t.hover))
+            .focus((s) => s.border_color(t.foreground)))
           .disabled(!canRun)
           .accessibility_label("Run task with project team")
           .on_click((_e, cx) => {
@@ -1130,248 +879,9 @@ export default class Kanban extends View {
               return runTeamTask({ space: scope.space, board: scope.board, taskId: task.id, appRoot: root, python: cfg?.python, exec });
             }, cx);
           })
-          .child(this.mutating ? "Please wait…" : task.status === "done" ? "Completed" : handoff.worker ? "Sent to worker" : handoff.phase === "delivered" ? "Sent to team" : handoff.locked ? "Delivery pending" : "Run task"),
+          .child(this.mutating ? "Sending…" : task.status === "done" ? "Completed" : handoff.worker ? "Sent to worker" : handoff.phase === "delivered" ? "Sent to team" : handoff.locked ? "Delivery pending" : "Run task"),
       )
-      .when(!!selectedDetail && !handoff.locked && !eligibleStatus && task.status === "blocked", (el) =>
-        el.child(div().text_size(11).text_color(t.blocked).child("Task has a real blocker or previous run. Resolve it before running.")))
-      .when(!!selectedDetail && !handoff.locked && !!task.assignee, (el) =>
-        el.child(div().text_size(11).text_color(t.muted).child("Assigned to a Hermes profile; team delivery is disabled.")))
-      .when(handoff.locked, (el) => el.child(div().text_size(11).text_color(t.muted).child(
-        handoff.worker ? `Worker: ${handoff.worker}`
-          : handoff.phase === "delivered" ? "Delivered to Hermes · awaiting worker selection"
-          : "Delivery pending or uncertain · inspect Hermes before retrying"
-      )))
-      .child(
-        h_flex()
-          .gap(6)
-          .child(
-            Button.new("kanban-btn-edit")
-              .h(24)
-              .px(8)
-              .rounded(5)
-              .flex()
-              .items_center()
-              .bg(t.raised)
-              .text_color(t.foreground)
-              .text_size(11)
-              .on_click(() => this.openTaskOverlay("edit-task", { taskId: task.id, title: task.title, body: task.body ?? "" }))
-              .child("Edit"),
-          )
-          .child(
-            Button.new("kanban-btn-comment")
-              .h(24)
-              .px(8)
-              .rounded(5)
-              .flex()
-              .items_center()
-              .bg(t.raised)
-              .text_color(t.foreground)
-              .text_size(11)
-              .on_click(() => this.openTaskOverlay("comment-task", { taskId: task.id }))
-              .child("Comment"),
-          )
-          .when(canUnblock, (el) =>
-            el.child(
-              Button.new("kanban-btn-unblock")
-                .h(24)
-                .px(8)
-                .rounded(5)
-                .flex()
-                .items_center()
-                .bg(t.raised)
-                .text_color(t.foreground)
-                .text_size(11)
-                .disabled(!wsOk || this.mutating)
-                .on_click((_e, cx) => {
-                  this.confirmUnblock = !this.confirmUnblock;
-                  this.assignPickerOpen = false;
-                  cx.notify();
-                })
-                .child("Unblock"),
-            ),
-          )
-          .child(
-            Button.new("kanban-btn-assign")
-              .h(24)
-              .px(8)
-              .rounded(5)
-              .flex()
-              .items_center()
-              .bg(t.raised)
-              .text_color(t.foreground)
-              .text_size(11)
-              .disabled(!wsOk || this.mutating || !selectedDetail || handoff.locked)
-              .on_click((_e, cx) => {
-                this.assignPickerOpen = !this.assignPickerOpen;
-                this.confirmUnblock = false;
-                if (this.assignPickerOpen) this.loadAssignees(cx);
-                cx.notify();
-              })
-              .child("Assign"),
-          ),
-      )
-      .when(this.confirmUnblock && wsOk && canUnblock, (el) =>
-        el.child(
-          v_flex()
-            .p(8)
-            .gap(6)
-            .rounded(6)
-            .bg(t.background)
-            .border_1()
-            .border_color(t.border)
-            .child(
-              div()
-                .text_size(11)
-                .text_color(t.foreground)
-                .child(
-                  task.assignee
-                    ? `Unblocking moves ${task.id} to Ready. Ready + Assigned (@${task.assignee}) can start running automatically in the Hermes gateway.`
-                    : `Unblocking moves ${task.id} to Ready.`,
-                ),
-            )
-            .child(
-              h_flex()
-                .gap(6)
-                .child(
-                  Button.new("kanban-unblock-confirm")
-                    .h(24)
-                    .px(8)
-                    .rounded(5)
-                    .flex()
-                    .items_center()
-                    .bg(t.solid)
-                    .text_color(t.solid_foreground)
-                    .text_size(11)
-                    .disabled(this.mutating)
-                    .on_click((_e, cx) =>
-                      this.runMutation(
-                        task,
-                        boardWorkdir,
-                        "Unblock",
-                        (scope, path) => unblockTask({ space: scope.space, board: scope.board, taskId: task.id, exec, hermesPath: path }),
-                        cx,
-                      ),
-                    )
-                    .child(this.mutating ? "Unblocking…" : "Confirm unblock"),
-                )
-                .child(
-                  Button.new("kanban-unblock-cancel")
-                    .h(24)
-                    .px(8)
-                    .rounded(5)
-                    .flex()
-                    .items_center()
-                    .bg(t.raised)
-                    .text_color(t.foreground)
-                    .text_size(11)
-                    .on_click((_e, cx) => {
-                      this.confirmUnblock = false;
-                      cx.notify();
-                    })
-                    .child("Cancel"),
-                ),
-            ),
-        ),
-      )
-      .when(this.assignPickerOpen && wsOk && !!selectedDetail && !handoff.locked, (el) =>
-        el.child(
-          v_flex()
-            .p(8)
-            .gap(6)
-            .rounded(6)
-            .bg(t.background)
-            .border_1()
-            .border_color(t.border)
-            .child(
-              div()
-                .text_size(10.5)
-                .text_color(t.blocked)
-                .child("Warning: Ready + Assigned tasks may start running automatically when the Hermes gateway dispatcher ticks."),
-            )
-            .when(!this.assigneesLoaded, (box) =>
-              box.child(div().text_size(11).text_color(t.dim).child("Loading on-disk profiles…")),
-            )
-            .when(this.assigneesLoaded && this.assignees.length === 0, (box) =>
-              box.child(div().text_size(11).text_color(t.dim).child("No on-disk Hermes profiles found.")),
-            )
-            .when(this.assignees.length > 0, (box) =>
-              box.child(
-                h_flex()
-                  .gap(4)
-                  .overflow_x_scroll()
-                  .children(
-                    this.assignees.map((profile) => {
-                      const on = this.selectedAssignee === profile;
-                      return Button.new(`kanban-prof-${profile}`)
-                        .h(22)
-                        .px(8)
-                        .rounded(5)
-                        .flex()
-                        .items_center()
-                        .flex_none()
-                        .bg(on ? t.selected : t.raised)
-                        .text_color(t.foreground)
-                        .text_size(11)
-                        .on_click((_e, cx) => {
-                          this.selectedAssignee = profile;
-                          cx.notify();
-                        })
-                        .child(profile);
-                    }),
-                  ),
-              ),
-            )
-            .child(
-              h_flex()
-                .gap(6)
-                .child(
-                  Button.new("kanban-assign-confirm")
-                    .h(24)
-                    .px(8)
-                    .rounded(5)
-                    .flex()
-                    .items_center()
-                    .bg(t.solid)
-                    .text_color(t.solid_foreground)
-                    .text_size(11)
-                    .disabled(!this.selectedAssignee || this.mutating)
-                    .on_click((_e, cx) =>
-                      this.runMutation(
-                        task,
-                        boardWorkdir,
-                        "Assign",
-                        (scope, path) => assignTask({
-                          space: scope.space,
-                          board: scope.board,
-                          taskId: task.id,
-                          profile: this.selectedAssignee,
-                          exec,
-                          hermesPath: path,
-                        }),
-                        cx,
-                      ),
-                    )
-                    .child(this.mutating ? "Assigning…" : "Confirm assign"),
-                )
-                .child(
-                  Button.new("kanban-assign-cancel")
-                    .h(24)
-                    .px(8)
-                    .rounded(5)
-                    .flex()
-                    .items_center()
-                    .bg(t.raised)
-                    .text_color(t.foreground)
-                    .text_size(11)
-                    .on_click((_e, cx) => {
-                      this.assignPickerOpen = false;
-                      cx.notify();
-                    })
-                    .child("Cancel"),
-                ),
-            ),
-        ),
-      )
+      .when(Boolean(runNote), (el) => el.child(div().text_size(11).text_color(t.muted).child(runNote)))
       .when(Boolean(this.actionError), (el) =>
         el.child(div().text_size(11).text_color(t.blocked).child(this.actionError)),
       )
@@ -1444,6 +954,22 @@ export default class Kanban extends View {
       );
   }
 
+  /** @param {Record<string, string>} t */
+  renderRefreshButton(t) {
+    return Button.new("kanban-refresh")
+      .h(26).px(9).rounded(6).flex().items_center()
+      .bg(/** @type {`#${string}`} */ (t.raised))
+      .text_color(/** @type {`#${string}`} */ (this.manualRefresh || this.mutating ? t.muted : t.foreground))
+      .text_size(11.5)
+      .disabled(Boolean(this.manualRefresh || this.mutating))
+      .on_click((_e, cx) => {
+        if (this.manualRefresh || this.mutating) return;
+        if (this.showBoardPicker) this.refreshBoards(cx);
+        this.refreshTasks(cx, { manual: true });
+      })
+      .child(this.manualRefresh ? "Refreshing…" : "Refresh");
+  }
+
   render() {
     if (this.mode) {
       return this.renderOverlay();
@@ -1510,19 +1036,18 @@ export default class Kanban extends View {
 
     const rawBoardMap = readBoardMap(shared(BOARD_MAP_SHARED_KEY));
     const hasBoard = canAccessBoard(space, board);
-    const boardMeta = hasBoard ? this.boards.find((b) => b.slug === board) ?? null : null;
+    const boardMeta = hasBoard && this.boundBoard?.slug === board ? this.boundBoard : null;
     const boardWorkdir = boardWorkspace(boardMeta);
     const workspaceBanner = !hasBoard
       ? null
-      : !this.boardsLoaded
+      : !this.tasksLoaded
         ? "Workspace: loading board metadata…"
         : boardWorkdir
           ? `Workspace: ${boardWorkdir}`
-          : "Workspace: not configured (read/edit/comment only; set via CLI)";
+          : "Workspace: not configured (read-only)";
 
-    const { lanes, unknown } = groupTasksByLane(this.tasks);
+    const { lanes, unknown } = groupTasksByLane(this.tasks, this.teamFlow);
     const narrow = (this.rowWidth ?? 1000) < 780;
-    const refreshing = this.inFlightGen === this.generation;
 
     return v_flex()
       .id("kanban-view")
@@ -1572,7 +1097,7 @@ export default class Kanban extends View {
                   div()
                     .truncate()
                     .text_size(11)
-                    .text_color(this.boardsLoaded && !boardWorkdir ? t.blocked : t.dim)
+                    .text_color(/** @type {`#${string}`} */ (this.tasksLoaded && !boardWorkdir ? t.blocked : t.dim))
                     .child(workspaceBanner),
                 ),
               ),
@@ -1609,45 +1134,10 @@ export default class Kanban extends View {
                   .bg(t.raised)
                   .text_color(t.foreground)
                   .text_size(11.5)
-                  .on_click(() => this.openTaskOverlay("new-board"))
+                  .on_click(() => this.openNewBoard())
                   .child("New board"),
               )
-              .when(hasBoard, (el) =>
-                el.child(
-                  Button.new("kanban-refresh")
-                    .h(26)
-                    .px(9)
-                    .rounded(6)
-                    .flex()
-                    .items_center()
-                    .bg(t.raised)
-                    .text_color(t.foreground)
-                    .text_size(11.5)
-                    .disabled(refreshing)
-                    .on_click((_e, cx) => {
-                      this.refreshBoards(cx);
-                      this.refreshTasks(cx);
-                    })
-                    .child(refreshing ? "Refreshing…" : "Refresh"),
-                ),
-              )
-              .when(hasBoard, (el) =>
-                el.child(
-                  Button.new("kanban-new-task")
-                    .h(26)
-                    .px(10)
-                    .rounded(6)
-                    .flex()
-                    .items_center()
-                    .bg(t.solid)
-                    .text_color(t.solid_foreground)
-                    .font_medium()
-                    .text_size(11.5)
-                    .disabled(!this.boardsLoaded || !boardWorkdir)
-                    .on_click(() => this.openTaskOverlay("new-task"))
-                    .child("New task"),
-                ),
-              )
+              .when(hasBoard, (el) => el.child(this.renderRefreshButton(t)))
               .when(Boolean(this.overlayId), (el) =>
                 el.child(
                   Button.new("kanban-close")
@@ -1770,13 +1260,16 @@ export default class Kanban extends View {
                     .bg(t.raised)
                     .text_color(t.foreground)
                     .text_size(11.5)
-                    .on_click(() => this.openTaskOverlay("new-board"))
+                    .on_click(() => this.openNewBoard())
                     .child("New board"),
                 ),
             ),
         ),
       )
-      .when(hasBoard, (el) =>
+      .when(hasBoard && !this.tasksLoaded && !this.error, (el) =>
+        el.child(div().p(16).text_color(/** @type {`#${string}`} */ (t.dim)).child("Loading Kanban…")),
+      )
+      .when(hasBoard && this.tasksLoaded, (el) =>
         el.child(
           h_flex()
             .flex_1()

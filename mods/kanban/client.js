@@ -171,62 +171,23 @@ async function readbackAfterWrite(opts) {
   }
 }
 
-export async function getRunActivity({ space, board, dbPath, taskIds, appRoot, python, exec, timeoutMs = 4000 } = {}) {
-  try {
-    assertScope(space, board);
-  } catch {
-    return {};
+/** @typedef {{id: string, title: string, status: string, body?: string, assignee?: string|null, workspace_kind?: string, workspace_path?: string, result?: string, last_comment?: number|null, last_event?: number|null}} BoardCard */
+/** @param {{space?: {id: string, machine?: string | null}, board?: string, appRoot?: string, python?: string, exec?: Function}} options
+ * @returns {Promise<{board: {slug: string, default_workdir?: string|null}, tasks: BoardCard[], activity: Record<string, string>, flow: Record<string, import('./model.js').ManualCardState>}>} */
+export async function getBoardActivity({ space, board, appRoot, python, exec } = {}) {
+  const slug = assertScope(space, board);
+  if (!appRoot || !python || ![appRoot, python].every(isAbsoluteWorkspacePath) || typeof exec !== 'function') {
+    throw new Error('Project Team status is unavailable');
   }
-  if (
-    typeof exec !== 'function'
-    || !isAbsoluteWorkspacePath(appRoot)
-    || !isAbsoluteWorkspacePath(python)
-    || !isAbsoluteWorkspacePath(dbPath)
-    || !Array.isArray(taskIds)
-  ) {
-    return {};
+  const helper = `${appRoot.replace(/[\\/]+$/, '')}/mods/kanban/run_status.py`;
+  const res = await exec(python, ['-B', helper, '--bound-board', slug], { timeout: 4000 });
+  if (res?.code !== 0) throw new Error(`Could not read bound Kanban board "${slug}"`);
+  const data = parseJson(res.stdout, 'board activity');
+  if (data?.board?.slug !== slug || !Array.isArray(data.tasks) || !data.activity || !data.flow || Array.isArray(data.activity) || Array.isArray(data.flow)
+      || typeof data.activity !== 'object' || typeof data.flow !== 'object') {
+    throw new Error('Kanban board activity returned unexpected payload');
   }
-
-  const allowed = new Set();
-  for (const rawId of taskIds) {
-    try {
-      allowed.add(taskId(rawId));
-    } catch {}
-  }
-  if (allowed.size === 0) return {};
-
-  let res;
-  try {
-    res = await exec(
-      python,
-      ['-B', `${appRoot.replace(/[\\/]+$/, '')}/mods/kanban/run_status.py`, dbPath.trim()],
-      { timeout: timeoutMs },
-    );
-  } catch {
-    return {};
-  }
-  if (!res || typeof res !== 'object' || res.code !== 0 || typeof res.stdout !== 'string' || !res.stdout.trim()) {
-    return {};
-  }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(res.stdout);
-  } catch {
-    return {};
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return {};
-  }
-
-  const out = {};
-  for (const id of allowed) {
-    const state = Object.prototype.hasOwnProperty.call(parsed, id) ? parsed[id] : undefined;
-    if (state === 'running' || state === 'paused') {
-      out[id] = state;
-    }
-  }
-  return out;
+  return data;
 }
 
 export async function runTeamTask({ space, board, taskId: rawId, appRoot, python, exec } = {}) {

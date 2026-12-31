@@ -215,6 +215,7 @@ class FakeRuntime:
                     "name": name,
                     "labels": {key: val},
                     "cwd": work_cwd,
+                    "foreground": {"pid": pid, "cwd": work_cwd},
                     "keep": "--keep" in hc_flags,
                     "die_with_parent": "--outlive-parent" not in hc_flags,
                     "status": {"app": engine_app, "state": "working"},
@@ -651,6 +652,7 @@ class TestProjectProvision(unittest.TestCase):
             existing_athena = {
                 "address": "w-athena-bare",
                 "pid": 1002,
+                "foreground": {"pid": 1002, "cwd": env["project_dir"]},
                 "parent": "hermes-a",
                 "state": "live",
                 "name": "Athena",
@@ -663,6 +665,7 @@ class TestProjectProvision(unittest.TestCase):
             existing_atlas = {
                 "address": "w-atlas-existing",
                 "pid": 1003,
+                "foreground": {"pid": 1003, "cwd": env["project_dir"]},
                 "parent": "hermes-a",
                 "state": "live",
                 "name": by_role["Atlas"]["name"],
@@ -1034,6 +1037,7 @@ class TestProjectProvision(unittest.TestCase):
                     {
                         "address": "w-athena-bare",
                         "pid": 1002,
+                        "foreground": {"pid": 1002, "cwd": env["project_dir"]},
                         "parent": "hermes-a",
                         "state": "live",
                         "name": "Athena",
@@ -1046,6 +1050,7 @@ class TestProjectProvision(unittest.TestCase):
                     {
                         "address": "w-atlas-existing",
                         "pid": 1003,
+                        "foreground": {"pid": 1003, "cwd": env["project_dir"]},
                         "parent": "hermes-a",
                         "state": "live",
                         "name": by_role["Atlas"]["name"],

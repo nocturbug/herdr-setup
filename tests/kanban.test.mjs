@@ -82,6 +82,11 @@ test('team handoff remains locked for delivered or uncertain attempts and shows 
   assert.equal(teamHandoff({ comments: [reserved, comment('[herdr-team:refused] id=87654321')] }).locked, true);
   assert.equal(teamHandoff({ comments: [reserved, delivered, refused] }).locked, true);
   assert.equal(teamHandoff({ comments: [reserved, delivered,routed] }).worker, 'Athena · t3t');
+  const uncertain = comment('[herdr-team:uncertain] id=12345678');
+  const noInput = comment('[herdr-team:no-input] id=12345678 Verified nothing was typed');
+  assert.equal(teamHandoff({ comments: [reserved, uncertain, noInput] }).locked, false);
+  assert.equal(teamHandoff({ comments: [reserved, delivered, noInput] }).locked, true);
+  assert.equal(teamHandoff({ comments: [reserved, uncertain, comment('[herdr-team:worker] id=12345678 role=Athena address=t3t turn=4'), noInput] }).locked, true);
   assert.equal(teamHandoff({ comments: [comment('[herdr-team:delivered] id=12345678', 'user')] }).locked, false);
 });
 
@@ -210,6 +215,20 @@ test('pending stale suppression rejects old space, board, or generation response
   // Same space & board, newer manual refresh generation invalidates earlier pending request.
   active = { spaceId: OTHER_SPACE.id, board: 'board-b', generation: 3 };
   assert.equal(model.isCurrentRequest(active, reqB), false);
+});
+
+test('live board read uses one read-only snapshot helper, not a list or dispatch command', async () => {
+  const client = await loadClient();
+  const task = { id: 't_1234', title: 'QA', status: 'blocked' };
+  const snapshot = { board: { slug: 'qa-panel', default_workdir: 'C:/qa' }, tasks: [task], flow: { [task.id]: { state: 'working' } }, activity: {} };
+  const calls = [];
+  const result = await client.getBoardActivity({
+    space: LOCAL_SPACE, board: 'qa-panel',
+    appRoot: 'C:/herdr', python: 'C:/python.exe',
+    exec: async (exe, argv) => { calls.push([exe, argv]); return { code: 0, stdout: JSON.stringify(snapshot) }; },
+  });
+  assert.deepEqual(result, snapshot);
+  assert.deepEqual(calls, [['C:/python.exe', ['-B', 'C:/herdr/mods/kanban/run_status.py', '--bound-board', 'qa-panel']]]);
 });
 
 test('listBoards and listTasks parse real Hermes JSON shapes and send exact argv without shell', async () => {

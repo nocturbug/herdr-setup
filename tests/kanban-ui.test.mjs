@@ -100,7 +100,7 @@ test('mods/personal-tabs renders Kanban button after Workers before caption cont
   }
 });
 
-test('mods/kanban/main.js renders native modal board without Kanban tabs while preserving checking guard, board mapping, 5 lanes, client actions, and openOverlay forms', async () => {
+test('Kanban modal retains five lanes and exposes Run as the only card mutation', async () => {
   const model = await loadModel();
   assert.ok(model, 'expected mods/kanban/model.js to exist');
   assert.equal(model.BOARD_MAP_SHARED_KEY, 'personal.kanban.boards.v1');
@@ -117,12 +117,9 @@ test('mods/kanban/main.js renders native modal board without Kanban tabs while p
   assert.doesNotMatch(mainSrc, /open_dialog/);
   assert.doesNotMatch(mainSrc, /p\.mod\s*===\s*["']kanban["']/, 'modal board must not require a Kanban tab pane');
   assert.doesNotMatch(mainSrc, /tab\.new|tab\.select/, 'modal board must not create or select Kanban tabs');
-  assert.match(mainSrc, /TextareaState/);
-  assert.match(mainSrc, /Textarea\.new/);
+  assert.match(mainSrc, /Input\.new/);
   assert.match(mainSrc, /cmd\s*===\s*["']new-board["']/);
-  assert.match(mainSrc, /cmd\s*===\s*["']new-task["']/);
-  assert.match(mainSrc, /new-task/);
-  assert.match(mainSrc, /edit-task/);
+  assert.doesNotMatch(mainSrc, /new-task|edit-task|comment-task|assignTask|unblockTask/);
   assert.match(mainSrc, /BOARD_MAP_SHARED_KEY/);
 
   for (const laneTitle of ['Backlog', 'Ready', 'In progress', 'Needs attention', 'Done']) {
@@ -131,13 +128,8 @@ test('mods/kanban/main.js renders native modal board without Kanban tabs while p
 
   for (const fnName of [
     'listBoards',
-    'listTasks',
+    'getBoardActivity',
     'showTask',
-    'createBacklogTask',
-    'editTask',
-    'commentTask',
-    'unblockTask',
-    'assignTask',
     'runTeamTask',
   ]) {
     assert.ok(mainSrc.includes(fnName), `expected ${fnName} usage in mods/kanban/main.js`);
@@ -163,7 +155,7 @@ test('Run task button delivers the selected card and locks after verified handof
   }
   const space = { id: 'sp-test', active: true };
   const task = { id: 't_a123', title: 'UI fixture', status: 'blocked', workspace_kind: 'dir', workspace_path: 'C:/proj', assignee: null };
-  const detail = { task, parents: [], runs: [], events: [{ kind: 'blocked', payload: { reason: 'initial_status' } }], comments: [] };
+  const detail = { task, parents: [], runs: [], events: [{ kind: 'blocked', payload: { reason: 'initial_status' } }], comments: [{ author: 'herdr-team', body: '[herdr-flow:ready] Scope verified' }] };
   const calls = [];
   const exec = async (exe, argv) => {
     calls.push({ exe, argv });
@@ -173,7 +165,7 @@ test('Run task button delivers the selected card and locks after verified handof
   const factory = new Function('View', 'div', 'Button', 'v_flex', 'h_flex', 'teamHandoff', 'workspaceMatchesSpace', 'canAccessBoard', 'checking', 'appHome', 'readTextFile', 'exec', 'runTeamTask', src.slice(src.indexOf('const POLL_INTERVAL_MS')).replace('export default class Kanban', 'class Kanban') + '\nreturn Kanban;');
   const Kanban = factory(View, () => el(), { new: id => el(id) }, () => el(), () => el(), teamHandoff, workspaceMatchesSpace, canAccessBoard, () => false, () => 'C:/herdr', async () => '{"python":"C:/Python/python.exe"}', exec, runTeamTask);
   const view = new Kanban();
-  Object.assign(view, { detail, tasks: [task], selectedTaskId: task.id, boardsLoaded: true, detailScroll: {}, scopeGeneration: 0, detailGeneration: 0, mutating: false });
+  Object.assign(view, { detail, tasks: [task], selectedTaskId: task.id, boardsLoaded: true, detailScroll: {}, scopeGeneration: 0, detailGeneration: 0, mutating: false, teamFlow: { [task.id]: { state: 'ready' } } });
   view.activeScope = () => ({ space, spaceId: space.id, board: 'proj-test' });
   view.cliPath = () => 'hermes';
   view.refreshTasks = () => {};
@@ -184,12 +176,16 @@ test('Run task button delivers the selected card and locks after verified handof
   const run = buttons.get('kanban-btn-run-team');
   assert.equal(run.disabled, false);
   run.on_click(null, cx);
+  view.renderDetail(t, 'C:/proj');
+  assert.equal(buttons.get('kanban-btn-run-team').label, 'Sending…');
+  run.on_click(null, cx);
   await Promise.all(pending);
+  assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].argv.slice(-3), [space.id, 'proj-test', task.id]);
   view.renderDetail(t, 'C:/proj');
   assert.equal(buttons.get('kanban-btn-run-team').disabled, true);
   assert.equal(buttons.get('kanban-btn-run-team').label, 'Sent to team');
-  assert.equal(buttons.get('kanban-btn-assign').disabled, true);
+  assert.equal(buttons.has('kanban-btn-assign'), false);
 });
 
 const RUNNING_TASK = {
@@ -226,7 +222,7 @@ const CARD_ACTIVITY_THEME = {
   background: 'background',
 };
 
-function createKanbanUiHarness() {
+function createKanbanUiHarness({ getBoardActivity = async () => ({ tasks: [], activity: {}, flow: {} }), listBoards = async () => [], showTask = async () => ({}), isCurrentRequest = () => true } = {}) {
   const NODE = Symbol('node');
   function el(kind, id = null) {
     const meta = { kind, id, textColor: null, children: [], attrs: {} };
@@ -268,7 +264,7 @@ function createKanbanUiHarness() {
     const color = meta.textColor ?? inheritedColor;
     for (const child of meta.children) {
       if (typeof child === 'string') {
-        out.push({ text: child, color, id: meta.id });
+        out.push({ text: child, color, id: meta.id, background: meta.attrs.bg, disabled: meta.attrs.disabled });
       } else if (child && typeof child === 'object') {
         textNodes(child, color, out);
       }
@@ -293,6 +289,10 @@ function createKanbanUiHarness() {
     'readTextFile',
     'exec',
     'runTeamTask',
+    'getBoardActivity',
+    'listBoards',
+    'showTask',
+    'isCurrentRequest',
     src.slice(src.indexOf('const POLL_INTERVAL_MS')).replace('export default class Kanban', 'class Kanban') + '\nreturn Kanban;',
   );
   const Kanban = factory(
@@ -309,9 +309,104 @@ function createKanbanUiHarness() {
     async () => '{}',
     async () => ({ code: 0, stdout: '{}' }),
     runTeamTask,
+    getBoardActivity,
+    listBoards,
+    showTask,
+    isCurrentRequest,
   );
   return { src, view: new Kanban(), textNodes };
 }
+
+test('first refresh fills the bound board without waiting for the CLI board list', async () => {
+  const card = { id: 't_abcd', title: 'Fresh card', status: 'blocked' };
+  let cliReads = 0;
+  const board = { slug: 'proj-test', default_workdir: 'C:/proj' };
+  const { view } = createKanbanUiHarness({
+    listBoards: async () => { cliReads++; return []; },
+    getBoardActivity: async ({ board: slug }) => {
+      assert.equal(slug, board.slug);
+      return { board, tasks: [card], activity: {}, flow: {} };
+    },
+  });
+  Object.assign(view, { generation: 0, inFlightGen: null, tasks: [], teamFlow: {}, boards: [] });
+  view.activeScope = () => ({ space: { id: 'sp-test' }, spaceId: 'sp-test', board: board.slug, generation: view.generation });
+  view.cliPath = () => 'hermes';
+  const pending = [];
+  const cx = { notify() {}, spawn(fn) { pending.push(fn(cx)); } };
+  view.refreshTasks(cx);
+  await Promise.all(pending);
+  assert.equal(cliReads, 0);
+  assert.deepEqual(view.tasks, [card]);
+  assert.equal(view.tasksLoaded, true);
+});
+
+test('selected history reloads when an automatic poll sees a comment during an older detail read', async () => {
+  const before = { id: 't_abcd', title: 'Task', status: 'blocked', last_comment: 1 };
+  const after = { ...before, last_comment: 2 };
+  let release;
+  const old = new Promise(resolve => { release = resolve; });
+  const fresh = { task: after, comments: [{ body: 'New comment' }] };
+  let detailReads = 0;
+  const { view } = createKanbanUiHarness({
+    getBoardActivity: async () => ({ board: { slug: 'proj-test' }, tasks: [after], activity: {}, flow: {} }),
+    showTask: async () => ++detailReads === 1 ? old : fresh,
+  });
+  Object.assign(view, { generation: 0, inFlightGen: null, detailGeneration: 0,
+    renderedScopeKey: 'sp-test::proj-test', tasks: [before], teamFlow: {}, selectedTaskId: before.id });
+  view.activeScope = () => ({ space: { id: 'sp-test' }, spaceId: 'sp-test', board: 'proj-test', generation: view.generation });
+  view.cliPath = () => 'hermes';
+  const pending = [];
+  const cx = { notify() {}, spawn(fn) { pending.push(fn(cx)); } };
+  view.loadTaskDetail(before.id, cx);
+  view.refreshTasks(cx);
+  await pending[1];
+  assert.deepEqual(view.tasks, [after]);
+  release({ task: before, comments: [{ body: 'Old comment' }] });
+  for (const job of pending) await job;
+  assert.deepEqual(view.detail, fresh);
+  assert.equal(detailReads, 2);
+});
+
+test('manual Refresh stays available and unchanged during automatic board polling', () => {
+  const { view, textNodes } = createKanbanUiHarness();
+  view.generation = 7;
+  view.inFlightGen = 7;
+  view.tasksLoaded = true;
+  view.mutating = false;
+  const nodes = () => textNodes(view.renderRefreshButton(CARD_ACTIVITY_THEME));
+  assert.equal(nodes()[0].text, 'Refresh');
+  assert.equal(nodes()[0].disabled, false);
+  view.manualRefresh = true;
+  assert.equal(nodes()[0].text, 'Refreshing…');
+  assert.equal(nodes()[0].disabled, true);
+  view.manualRefresh = false;
+  assert.equal(nodes()[0].text, 'Refresh');
+});
+
+test('manual Refresh joins the active poll and clears on success or failure', async () => {
+  for (const fail of [false, true]) {
+    let settle;
+    const response = new Promise((resolve, reject) => { settle = fail ? reject : resolve; });
+    const { view, textNodes } = createKanbanUiHarness({ getBoardActivity: () => response });
+    Object.assign(view, {
+      generation: 0, inFlightGen: null, tasks: [], teamFlow: {},
+      boards: [{ slug: 'proj-test', db_path: 'C:/proj/kanban.db' }],
+    });
+    view.activeScope = () => ({ space: { id: 'sp-test' }, spaceId: 'sp-test', board: 'proj-test', generation: view.generation });
+    view.cliPath = () => 'hermes';
+    const pending = [];
+    const cx = { notify() {}, spawn(fn) { pending.push(fn(cx)); } };
+    view.refreshTasks(cx);
+    assert.equal(textNodes(view.renderRefreshButton(CARD_ACTIVITY_THEME))[0].disabled, false);
+    view.refreshTasks(cx, { manual: true });
+    assert.equal(pending.length, 1);
+    assert.equal(textNodes(view.renderRefreshButton(CARD_ACTIVITY_THEME))[0].text, 'Refreshing…');
+    settle(fail ? new Error('read failed') : { tasks: [], activity: {}, flow: {} });
+    await Promise.all(pending);
+    assert.equal(textNodes(view.renderRefreshButton(CARD_ACTIVITY_THEME))[0].text, 'Refresh');
+    assert.equal(view.inFlightGen, null);
+  }
+});
 
 test('running card stays in In progress lane and maps runActivity to badge and tone', async () => {
   const model = await loadModel();
@@ -366,5 +461,46 @@ test('running detail status line maps runActivity to badge and tone', () => {
       `${name}: expected detail status label "${label}"`,
     );
     assert.equal(statusLine.color, tone, `${name}: expected detail status tone "${tone}"`);
+  }
+});
+
+test('a ready card keeps the Run action enabled and styled during background detail refresh', () => {
+  const { view, textNodes } = createKanbanUiHarness();
+  const task = { ...RUNNING_TASK, status: 'blocked' };
+  Object.assign(view, {
+    detail: { task, parents: [], runs: [], events: [], comments: [] },
+    tasks: [task], selectedTaskId: task.id, boardsLoaded: true, detailInFlight: false,
+    teamFlow: { [task.id]: { state: 'ready' } },
+  });
+  const renderRun = () => textNodes(view.renderDetail(CARD_ACTIVITY_THEME, 'C:/proj'))
+    .find(n => n.id === 'kanban-btn-run-team');
+  const before = renderRun();
+  assert.equal(before?.text, 'Run task');
+  assert.equal(before.disabled, false);
+  view.detailInFlight = true;
+  assert.deepEqual(renderRun(), before);
+});
+
+test('manual lane and Run state distinguish approval, dependencies, delivery and worker acceptance', async () => {
+  const { view, textNodes } = createKanbanUiHarness();
+  const { groupTasksByLane } = await loadModel();
+  const task = { ...RUNNING_TASK, status: 'blocked' };
+  Object.assign(view, { detail: { task }, tasks: [task], selectedTaskId: task.id, boardsLoaded: true });
+  for (const [state, lane, label, reason] of [
+    ['backlog', 'backlog', 'Backlog', 'Awaiting approval'],
+    ['ready', 'ready', 'Ready', 'Scope verified'],
+    ['delivered', 'ready', 'Awaiting worker', null],
+    ['accepted', 'running', 'In progress', null],
+    ['working', 'running', 'In progress', 'Approved implementation started'],
+    ['review', 'running', 'Under review', null],
+    ['attention', 'attention', 'Needs attention', 'A dependency is not Done'],
+  ]) {
+    view.teamFlow = { [task.id]: { state, reason, worker: state === 'accepted' ? 'Athena' : null } };
+    assert.deepEqual(groupTasksByLane([task], view.teamFlow).lanes[lane], [task]);
+    const nodes = textNodes(view.renderDetail(CARD_ACTIVITY_THEME, 'C:/proj'));
+    assert.equal(nodes.find(n => n.id === 'kanban-btn-run-team')?.disabled, state !== 'ready');
+    assert.ok(nodes.some(n => n.text.startsWith(`${task.id} · ${label}`)), state);
+    if (state === 'attention') assert.ok(nodes.some(n => n.text === reason));
+    if (state === 'accepted') assert.ok(nodes.some(n => n.text.includes('Athena')));
   }
 });

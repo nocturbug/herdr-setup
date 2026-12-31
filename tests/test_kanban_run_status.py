@@ -6,7 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 MOD_DIR = ROOT / "mods" / "kanban"
@@ -94,6 +96,75 @@ def map_probe(results):
 
 
 class KanbanRunStatusTest(unittest.TestCase):
+    def test_manual_flow_projects_inert_cards_and_requires_a_paired_worker_turn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "kanban.db"
+            ids = [f"t_{n}" for n in range(16)]
+            write_db(db_path, tasks=[(i, "blocked", None, None, None, None) for i in ids],
+                     events=[event_row(n + 1, i, None, "blocked", {"reason": "initial_status"}) for n, i in enumerate(ids)])
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.executescript("""
+                    ALTER TABLE tasks ADD COLUMN assignee TEXT;
+                    CREATE TABLE task_comments (id INTEGER PRIMARY KEY, task_id TEXT, author TEXT, body TEXT);
+                    CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
+                """)
+                entries = {
+                    "t_0": ["[herdr-flow:backlog] Awaiting approval"],
+                    "t_1": ["[herdr-flow:ready] Scope verified"],
+                    "t_2": ["[herdr-flow:ready] Scope verified", "[herdr-team:reserved] id=abcdef123456", "[herdr-team:delivered] id=abcdef123456"],
+                    "t_3": ["[herdr-flow:ready] Scope verified", "[herdr-team:reserved] id=abcdef123456", "[herdr-team:worker] id=abcdef123456 role=Athena address=t22 turn=4", "[herdr-team:delivered] id=abcdef123456"],
+                    "t_4": ["[herdr-flow:ready] Scope verified", "[herdr-flow:attention] Athena busy"],
+                    "t_5": ["[herdr-flow:ready] Scope verified", "[herdr-team:reserved] id=abcdef123456", "[herdr-team:delivered] id=abcdef123456", "[herdr-team:worker] id=111111111111 role=Athena address=t22 turn=7"],
+                    "t_6": ["[herdr-flow:ready] Scope verified"],
+                    "t_7": ["[herdr-flow:ready] Scope verified"],
+                    "t_8": ["[herdr-team:reserved] id=abcdef123456", "[herdr-team:delivered] id=abcdef123456", "[herdr-team:worker] role=Athena address=t22"],
+                    "t_9": ["[herdr-flow:ready] Scope verified", "[herdr-team:reserved] id=abcdef123456", "[herdr-team:uncertain] id=abcdef123456", "[herdr-team:no-input] id=abcdef123456 No input verified"],
+                }
+                db.executemany("INSERT INTO task_comments(task_id,author,body) VALUES (?, 'herdr-team', ?)",
+                               [(i, body) for i, bodies in entries.items() for body in bodies])
+                db.execute("INSERT INTO task_links VALUES ('t_0','t_6')")
+                db.execute("UPDATE tasks SET assignee='default' WHERE id='t_7'")
+                db.execute("UPDATE tasks SET assignee='default' WHERE id='t_11'")
+                db.execute("INSERT INTO task_events VALUES (100, 't_12', NULL, 'blocked', '{\"reason\":\"permission\"}')")
+                db.execute("INSERT INTO task_comments(task_id,author,body) VALUES ('t_13','herdr-team','[herdr-flow:attention] Real validation blocker')")
+                db.execute("INSERT INTO task_comments(task_id,author,body) VALUES ('t_14','herdr-team','[herdr-flow:working] Approved implementation started by Hermes')")
+                db.execute("INSERT INTO task_comments(task_id,author,body) VALUES ('t_15','herdr-team','[herdr-flow:working] Approved implementation started by Hermes'), ('t_15','herdr-team','[herdr-flow:review] Final tests')")
+            flow = run_status.read_team_flow(db_path)
+            self.assertEqual({i: data["state"] for i, data in flow.items()}, {
+                "t_0": "backlog", "t_1": "ready", "t_2": "delivered", "t_3": "accepted",
+                "t_4": "attention", "t_5": "delivered", "t_6": "attention", "t_9": "ready",
+                "t_10": "backlog", "t_11": "backlog", "t_13": "attention", "t_14": "working", "t_15": "review",
+            })
+            self.assertEqual(flow["t_3"]["worker"], "Athena")
+            self.assertEqual(flow["t_4"]["reason"], "Athena busy")
+            with closing(sqlite3.connect(db_path)) as db, db:
+                for field in ("title", "body", "workspace_kind", "workspace_path", "result"):
+                    db.execute(f"ALTER TABLE tasks ADD COLUMN {field} TEXT")
+                db.execute("ALTER TABLE tasks ADD COLUMN priority INTEGER DEFAULT 0")
+                db.execute("ALTER TABLE tasks ADD COLUMN created_at INTEGER DEFAULT 0")
+                db.execute("UPDATE tasks SET title='QA task', workspace_kind='dir', workspace_path=?", (tmp,))
+            self.assertEqual(run_status.read_board_snapshot(db_path)["flow"]["t_14"]["state"], "working")
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute("UPDATE tasks SET status='done' WHERE id='t_14'")
+            snapshot = run_status.read_board_snapshot(db_path)
+            self.assertNotIn("t_14", snapshot["flow"])
+            self.assertEqual(next(t for t in snapshot["tasks"] if t["id"] == "t_14")["status"], "done")
+            board_dir = Path(tmp) / "kanban/boards/qa-panel"
+            board_dir.mkdir(parents=True)
+            db_path.replace(board_dir / "kanban.db")
+            meta = board_dir / "board.json"
+            meta.write_text(json.dumps({"slug": "qa-panel", "default_workdir": tmp}), encoding="utf-8-sig")
+            env = {"HERMES_KANBAN_HOME": tmp, "HERMES_KANBAN_DB": "", "HERMES_KANBAN_TASK": "", "HERMES_DELEGATED_CHILD_CONTEXT": ""}
+            with patch.dict(os.environ, env):
+                bound = run_status.read_bound_board("qa-panel")
+                self.assertEqual(bound["board"], {"slug": "qa-panel", "default_workdir": tmp})
+                self.assertEqual(bound["tasks"], snapshot["tasks"])
+                meta.write_text('{"archived": true}', encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "archived"):
+                    run_status.read_bound_board("qa-panel")
+                with self.assertRaisesRegex(ValueError, "slug"):
+                    run_status.read_bound_board("../qa-panel")
+
     def test_valid_live_dead_reused_and_inaccessible_probe(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "kanban.db"
