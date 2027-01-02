@@ -3,17 +3,79 @@ import { Button, h_flex } from "gpui-base";
 import { agents, panes, props, run, theme, home, spaces, terminals, shared, setShared, notify, checking, nextCommand } from "herdr";
 // Herdr resolves modules within each mod directory. Shared with workers/model.js.
 const PARKED_WORKERS_KEY = "personal.workers.parked.v1";
+const PENDING_PARKS_KEY = "personal.pane.pending-parks.v1";
+const ACTIVE_TRANSFER_KEY = "personal.tabs.transfer.v1";
+const PENDING_TTL_MS = 2000;
 const HIDE_TAB = "personal.pane.hide-tab";
 const TAB_DRAG = "personal.pane.tab-drag";
 // Shared across headers while native park requests are still pending.
+// Note: shared locks are advisory across mods, not atomic with native commands.
 const parking = new Map();
+let pendingSeq = 0;
+
+function nextToken(prefix) {
+  pendingSeq += 1;
+  return `${prefix}-${Date.now()}-${pendingSeq}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function activeTransfer() {
+  const entry = /** @type {any} */ (shared(ACTIVE_TRANSFER_KEY));
+  if (!entry || typeof entry !== "object" || typeof entry.token !== "string" || !Number.isFinite(entry.until)) return null;
+  if (entry.until <= Date.now()) {
+    if (!checking()) setShared(ACTIVE_TRANSFER_KEY, null);
+    return null;
+  }
+  return entry;
+}
+
+function releaseTransfer(token) {
+  if (!token || checking()) return;
+  const entry = /** @type {any} */ (shared(ACTIVE_TRANSFER_KEY));
+  if (entry?.token === token) setShared(ACTIVE_TRANSFER_KEY, null);
+}
+
+function readPendingParks() {
+  const raw = /** @type {Record<string, any> | null} */ (shared(PENDING_PARKS_KEY));
+  if (!raw || typeof raw !== "object") return {};
+  const now = Date.now();
+  /** @type {Record<string, any>} */
+  const next = {};
+  let pruned = false;
+  for (const [pane, entry] of Object.entries(raw)) {
+    if (entry && typeof entry === "object" && typeof entry.token === "string"
+      && Number.isFinite(entry.until) && entry.until > now) {
+      next[pane] = entry;
+    } else {
+      pruned = true;
+    }
+  }
+  if (pruned && !checking()) setShared(PENDING_PARKS_KEY, Object.keys(next).length ? next : null);
+  return next;
+}
+
+function setPendingPark(pane, entry) {
+  if (checking()) return;
+  const next = readPendingParks();
+  next[pane] = entry;
+  setShared(PENDING_PARKS_KEY, next);
+}
+
+function clearPendingPark(pane, token) {
+  if (!token || checking()) return;
+  const raw = /** @type {Record<string, any> | null} */ (shared(PENDING_PARKS_KEY));
+  if (!raw || typeof raw !== "object" || raw[pane]?.token !== token) return;
+  const next = { ...raw };
+  delete next[pane];
+  setShared(PENDING_PARKS_KEY, Object.keys(next).length ? next : null);
+}
 
 function isParking(pane) {
   const at = parking.get(pane);
-  if (at === undefined) return false;
-  if (Date.now() - at < 2000) return true;
-  parking.delete(pane);
-  return false;
+  if (at !== undefined) {
+    if (Date.now() - at < PENDING_TTL_MS) return true;
+    parking.delete(pane);
+  }
+  return Boolean(readPendingParks()[pane]);
 }
 
 function icon(p, size, color) {
@@ -56,7 +118,7 @@ export default class Pane extends View {
   }
 
   hideTab(cx) {
-    if (checking()) return;
+    if (checking() || activeTransfer()) return;
     const request = shared(HIDE_TAB);
     const pane = props()?.pane;
     if (!request || request.pane !== pane) return;
@@ -68,8 +130,8 @@ export default class Pane extends View {
   }
 
   /** @param {import("gpui-kit").MouseButtonEvent} e @param {import("gpui-kit").Context} cx */
-  dropTab(e, cx) {
-    if (checking()) return;
+  dropTab(e, cx, direction = "right") {
+    if (checking() || activeTransfer()) return;
     const drag = shared(TAB_DRAG);
     if (!drag || Date.now() - drag.at > 30_000
       || Math.hypot(e.position.x - drag.start.x, e.position.y - drag.start.y) < 8) return;
@@ -78,64 +140,137 @@ export default class Pane extends View {
     const target = all.find(p => p.pane === props()?.pane);
     const source = all.filter(p => p.tab === drag.tab);
     const space = active();
-    if (!target || isParking(target.pane) || target.tab === drag.tab || !space?.tabs.some(t => t.id === target.tab && t.active)
+    if (!target || isParking(target.pane) || isParking(drag.pane) || target.tab === drag.tab
+      || !space?.tabs.some(t => t.id === target.tab && t.active)
       || !space.tabs.some(t => t.id === drag.tab) || source.length !== 1
       || source[0].pane !== drag.pane || source[0].terminal !== drag.terminal) return;
     setShared(TAB_DRAG, null);
-    this.closePane(drag.pane, cx, true, (terminal) => {
+    const dragToken = nextToken("drag");
+    const startedAt = Date.now();
+    const sourceTerm = terminals().find(t => t.address === drag.terminal && t.state === "live");
+    setShared(ACTIVE_TRANSFER_KEY, {
+      token: dragToken,
+      kind: "drag",
+      space: drag.space,
+      tab: drag.tab,
+      pane: drag.pane,
+      terminal: drag.terminal,
+      created: sourceTerm?.created_ms ?? null,
+      targetTab: target.tab,
+      targetPane: target.pane,
+      direction,
+      at: startedAt,
+      until: startedAt + PENDING_TTL_MS,
+    });
+    const started = this.closePane(drag.pane, cx, true, (terminal) => {
       const created = terminal.created_ms;
-      const deadline = Date.now() + 2000;
+      const deadline = Date.now() + PENDING_TTL_MS;
+      const current = activeTransfer();
+      if (current?.token === dragToken) {
+        setShared(ACTIVE_TRANSFER_KEY, { ...current, created, until: deadline });
+      }
+      const finishDrag = () => {
+        clearPendingPark(drag.pane, dragToken);
+        releaseTransfer(dragToken);
+      };
       const settle = () => {
+        const transfer = activeTransfer();
+        if (!transfer || transfer.token !== dragToken) {
+          clearPendingPark(drag.pane, dragToken);
+          return;
+        }
         const rows = panes();
         const live = terminals().some(t => t.address === drag.terminal && t.created_ms === created && t.state === "live");
-        if (!live || rows.some(p => p.terminal === drag.terminal && p.pane !== drag.pane)) return;
+        if (!live || rows.some(p => p.terminal === drag.terminal && p.pane !== drag.pane)) return finishDrag();
+        if (Date.now() >= deadline) {
+          if (!rows.some(p => p.pane === drag.pane)) {
+            notify({ title: "Agent kept in Workers", body: "Moving the agent timed out.", level: "warning" });
+          }
+          return finishDrag();
+        }
         if (rows.some(p => p.pane === drag.pane)) {
-          if (Date.now() < deadline) cx.timer.after(40, settle);
+          cx.timer.after(40, settle);
           return;
         }
         if (isParking(target.pane) || !active()?.tabs.some(t => t.id === target.tab && t.active)
           || !rows.some(p => p.pane === target.pane && p.tab === target.tab)) {
           notify({ title: "Agent kept in Workers", body: "The destination pane is no longer active.", level: "warning" });
-          return;
+          return finishDrag();
         }
         run("pane.focus", { pane: target.pane });
-        if (panes().some(p => p.pane === target.pane && p.focused)) run("terminal.keep", { terminal: drag.terminal, place: "right" });
+        if (panes().some(p => p.pane === target.pane && p.focused)) {
+          run("terminal.keep", { terminal: drag.terminal, place: direction === "down" || direction === "up" ? "down" : "right" });
+        }
+        const waitAttached = () => {
+          const t = activeTransfer();
+          if (!t || t.token !== dragToken) return clearPendingPark(drag.pane, dragToken);
+          if (panes().some(p => p.terminal === drag.terminal) || Date.now() >= deadline) return finishDrag();
+          cx.timer.after(40, waitAttached);
+        };
+        if (panes().some(p => p.terminal === drag.terminal)) finishDrag();
+        else cx.timer.after(40, waitAttached);
       };
       // ponytail: bounded checks of native park; if late, Workers can still reopen it.
       cx.timer.after(40, settle);
-    });
+    }, dragToken);
+    if (!started) releaseTransfer(dragToken);
   }
 
   /** @param {string} pane @param {import("gpui-kit").Context} cx @param {boolean} [agentOnly]
-   * @param {(terminal: ReturnType<typeof terminals>[number]) => void} [afterPark] */
-  closePane(pane, cx, agentOnly = false, afterPark) {
-    if (checking()) return;
+   * @param {(terminal: ReturnType<typeof terminals>[number]) => void} [afterPark]
+   * @param {string} [transferToken] */
+  closePane(pane, cx, agentOnly = false, afterPark, transferToken) {
+    if (checking()) return false;
+    const currentTransfer = activeTransfer();
+    if (currentTransfer && currentTransfer.token !== transferToken) return false;
     const all = panes();
     const p = all.find(p => p.pane === pane);
-    if (!p) return;
+    if (!p) return false;
     const agent = p.terminal && agents().find(a => a.address === p.terminal);
     if (!p.terminal || (!agent && !p.program?.agent && !p.status)) {
       if (!agentOnly) run("pane.close", { pane });
-      return;
+      return false;
     }
     const space = spaces().find(s => s.tabs.some(tab => tab.id === p.tab));
     const terminal = terminals().find(t => t.address === p.terminal && t.state === "live");
-    const failed = () => notify({ title: "Agent pane not hidden", body: "Its terminal was not stopped.", level: "warning" });
+    const failed = () => {
+      notify({ title: "Agent pane not hidden", body: "Its terminal was not stopped.", level: "warning" });
+      return false;
+    };
     if (!space || !Number.isFinite(terminal?.created_ms)) return failed();
 
     for (const pending of parking.keys()) {
       if (!all.some(row => row.pane === pending)) parking.delete(pending);
     }
     const now = Date.now();
-    if (isParking(pane)) return;
+    if (isParking(pane)) return false;
+    const parkToken = transferToken || nextToken("park");
     parking.set(pane, now);
+    setPendingPark(pane, {
+      terminal: p.terminal,
+      created: terminal.created_ms,
+      at: now,
+      until: now + PENDING_TTL_MS,
+      token: parkToken,
+    });
     const wouldRemoveSpace = (scope, rows) => !rows.some(row => !isParking(row.pane)
       && scope?.tabs.some(tab => tab.id === row.tab));
     const cancel = () => {
       parking.delete(pane);
+      clearPendingPark(pane, parkToken);
+      if (transferToken) releaseTransfer(transferToken);
       failed();
     };
     const park = () => {
+      if (readPendingParks()[pane]?.token !== parkToken) return;
+      if (transferToken) {
+        const transfer = activeTransfer();
+        if (!transfer || transfer.token !== transferToken) {
+          parking.delete(pane);
+          clearPendingPark(pane, parkToken);
+          return;
+        }
+      }
       const current = panes();
       if (!current.some(row => row.pane === pane && row.terminal === p.terminal && row.tab === p.tab)
         || (afterPark && current.filter(row => row.tab === p.tab).length !== 1)
@@ -160,6 +295,7 @@ export default class Pane extends View {
     } else {
       park();
     }
+    return true;
   }
 
   button(t, id, icon, action, tooltip = undefined) {

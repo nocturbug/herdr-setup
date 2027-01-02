@@ -6,6 +6,14 @@ import { isAgyWorker, parseAgyQuota, agyCliPath } from "./agy-quota.js";
 
 const AGY_QUOTA_MIN_INTERVAL_MS = 60_000;
 const AGY_QUOTA_TIMEOUT_MS = 10_000;
+// Advisory cross-mod reservation shared with personal-tabs and personal-pane.
+const ACTIVE_TRANSFER_KEY = "personal.tabs.transfer.v1";
+
+function hasActiveTransfer() {
+  const entry = /** @type {any} */ (shared(ACTIVE_TRANSFER_KEY));
+  return Boolean(entry && typeof entry === "object" && typeof entry.token === "string"
+    && Number.isFinite(entry.until) && entry.until > Date.now());
+}
 
 const STATUS_LABEL = {
   working: "Working",
@@ -248,6 +256,11 @@ export default class Workers extends View {
     const pending = this.confirmClose;
     this.confirmClose = null;
     if (action === "cancel-close") return cx.notify();
+    if (hasActiveTransfer()) {
+      this.actionError = "Tab transfer in progress";
+      cx.notify();
+      return;
+    }
     const resolution = resolveWorkerAction(
       action === "confirm-close" ? "close" : action,
       selectedAddress,

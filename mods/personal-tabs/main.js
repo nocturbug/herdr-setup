@@ -1,6 +1,6 @@
 import { View, div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, checking, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings, nextCommand } from "herdr";
+import { spaces, panes, agents, terminals, checking, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings, nextCommand, notify } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 
 
@@ -9,6 +9,176 @@ const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").repla
 const TAB_HEIGHT = 35;
 const HIDE_TAB = "personal.pane.hide-tab";
 const TAB_DRAG = "personal.pane.tab-drag";
+// Herdr resolves modules within each mod directory. Shared with workers/model.js and personal-pane/main.js.
+// Note: shared locks are advisory across mods, not atomic with native commands.
+const PARKED_WORKERS_KEY = "personal.workers.parked.v1";
+const PENDING_PARKS_KEY = "personal.pane.pending-parks.v1";
+const ACTIVE_TRANSFER_KEY = "personal.tabs.transfer.v1";
+const SEND_TAB_REQUEST = "personal.tabs.send-tab";
+const SEND_DIRECTIONS = new Set(["left", "right", "up", "down"]);
+const SEND_DIRECTION_ITEMS = [
+  ["Split left", "left"],
+  ["Split right", "right"],
+  ["Split above", "up"],
+  ["Split below", "down"],
+];
+const SEND_TIMEOUT_MS = 2000;
+const SEND_POLL_MS = 40;
+let transferSeq = 0;
+
+function nextTransferToken() {
+  transferSeq += 1;
+  return `send-${Date.now()}-${transferSeq}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function activeTransfer() {
+  const entry = /** @type {any} */ (shared(ACTIVE_TRANSFER_KEY));
+  if (!entry || typeof entry !== "object" || typeof entry.token !== "string" || !Number.isFinite(entry.until)) return null;
+  if (entry.until <= Date.now()) {
+    if (!checking()) setShared(ACTIVE_TRANSFER_KEY, null);
+    return null;
+  }
+  return entry;
+}
+
+function refreshTransfer(token, until) {
+  if (!token || checking()) return false;
+  const entry = /** @type {any} */ (shared(ACTIVE_TRANSFER_KEY));
+  if (!entry || entry.token !== token || entry.until <= Date.now()) return false;
+  setShared(ACTIVE_TRANSFER_KEY, { ...entry, until });
+  return true;
+}
+
+function releaseTransfer(token) {
+  if (!token || checking()) return;
+  const entry = /** @type {any} */ (shared(ACTIVE_TRANSFER_KEY));
+  if (entry?.token === token) setShared(ACTIVE_TRANSFER_KEY, null);
+}
+
+function readPendingParks() {
+  const raw = /** @type {Record<string, any> | null} */ (shared(PENDING_PARKS_KEY));
+  if (!raw || typeof raw !== "object") return {};
+  const now = Date.now();
+  /** @type {Record<string, any>} */
+  const next = {};
+  let pruned = false;
+  for (const [pane, entry] of Object.entries(raw)) {
+    if (entry && typeof entry === "object" && typeof entry.token === "string"
+      && Number.isFinite(entry.until) && entry.until > now) {
+      next[pane] = entry;
+    } else {
+      pruned = true;
+    }
+  }
+  if (pruned && !checking()) setShared(PENDING_PARKS_KEY, Object.keys(next).length ? next : null);
+  return next;
+}
+
+function setPendingPark(pane, entry) {
+  if (checking()) return;
+  const next = readPendingParks();
+  next[pane] = entry;
+  setShared(PENDING_PARKS_KEY, next);
+}
+
+function clearPendingPark(pane, token) {
+  if (!token || checking()) return;
+  const raw = /** @type {Record<string, any> | null} */ (shared(PENDING_PARKS_KEY));
+  if (!raw || typeof raw !== "object" || raw[pane]?.token !== token) return;
+  const next = { ...raw };
+  delete next[pane];
+  setShared(PENDING_PARKS_KEY, Object.keys(next).length ? next : null);
+}
+
+function hasPendingPark(pane, terminal) {
+  const pending = readPendingParks();
+  if (pane && pending[pane]) return true;
+  if (terminal && Object.values(pending).some(entry => entry.terminal === terminal)) return true;
+  return false;
+}
+
+/** @param {string} _step @param {number} itemIndex */
+function tabMenuScrollIndex(_step, itemIndex) {
+  // The submenu header and divider sit outside the scrollable items container.
+  return itemIndex;
+}
+
+/** @param {{ space: string, tab: string, pane: string, terminal: string, created: number }} req */
+function sourceMatchesRequest(req) {
+  if (!req || typeof req !== "object") return false;
+  if (typeof req.space !== "string" || typeof req.tab !== "string"
+    || typeof req.pane !== "string" || typeof req.terminal !== "string"
+    || !Number.isFinite(req.created)) return false;
+  const space = spaces().find(s => s.active && !s.machine && s.id === req.space);
+  if (!space || !space.tabs.some(t => t.id === req.tab)) return false;
+  const source = agentTabPane(req.tab, panes());
+  if (!source || source.pane !== req.pane || source.terminal !== req.terminal) return false;
+  return Boolean(liveTerminal(req.terminal, req.created));
+}
+
+/** @param {string} address @param {number} [created] */
+function liveTerminal(address, created) {
+  if (typeof address !== "string" || !address) return null;
+  const term = terminals().find(t => t.address === address && t.state === "live");
+  if (!term || !Number.isFinite(term.created_ms)) return null;
+  if (created !== undefined && term.created_ms !== created) return null;
+  return term;
+}
+
+/** @param {string} tabId @param {ReturnType<typeof spaces>[number]} space @param {ReturnType<typeof panes>} allPanes */
+function sendTargets(tabId, space, allPanes) {
+  if (!space || space.machine) return [];
+  return space.tabs.filter(t => t.id !== tabId && allPanes.some(p => p.tab === t.id));
+}
+
+/** @param {string} tabId @param {string} spaceId */
+function sendMenuRequest(tabId, spaceId) {
+  const space = spaces().find(s => s.active && !s.machine && s.id === spaceId);
+  if (!space || !space.tabs.some(t => t.id === tabId)) return null;
+  const allPanes = panes();
+  const source = agentTabPane(tabId, allPanes);
+  if (!source) return null;
+  const term = liveTerminal(source.terminal);
+  if (!term || !sendTargets(tabId, space, allPanes).length) return null;
+  return { space: space.id, tab: tabId, pane: source.pane, terminal: source.terminal, created: term.created_ms };
+}
+
+/** @param {{ space: string, tab: string, pane: string, terminal: string, created: number, targetTab: string, targetPane: string, direction: string }} request */
+function validateSendRequest(request) {
+  if (!request || typeof request !== "object") return null;
+  if (!SEND_DIRECTIONS.has(request.direction)) return null;
+  if (typeof request.space !== "string" || typeof request.tab !== "string"
+    || typeof request.pane !== "string" || typeof request.terminal !== "string"
+    || typeof request.targetTab !== "string" || typeof request.targetPane !== "string"
+    || !Number.isFinite(request.created)) return null;
+  if (request.targetTab === request.tab) return null;
+  const space = spaces().find(s => s.active && !s.machine && s.id === request.space);
+  if (!space || !space.tabs.some(t => t.id === request.tab) || !space.tabs.some(t => t.id === request.targetTab)) return null;
+  const allPanes = panes();
+  const source = agentTabPane(request.tab, allPanes);
+  if (!source || source.pane !== request.pane || source.terminal !== request.terminal) return null;
+  const target = allPanes.find(p => p.pane === request.targetPane && p.tab === request.targetTab);
+  if (!target) return null;
+  const term = liveTerminal(request.terminal, request.created);
+  if (!term) return null;
+  const agent = agents().find(a => a.address === request.terminal);
+  return { space, source, target, term, agent };
+}
+
+/** @param {ReturnType<typeof spaces>[number]["tabs"][number]} tab @param {ReturnType<typeof panes>} allPanes @param {number} fallbackIndex */
+function tabMenuTitle(tab, allPanes, fallbackIndex) {
+  const num = Number.isFinite(tab.index) ? tab.index : fallbackIndex;
+  const lead = allPanes.find(p => p.tab === tab.id && p.program?.agent) ?? allPanes.find(p => p.tab === tab.id);
+  const name = label(tab, lead);
+  return !name || name === String(num) ? `Tab ${num}` : `Tab ${num} · ${name}`;
+}
+
+/** @param {ReturnType<typeof panes>[number]} p */
+function paneMenuTitle(p) {
+  const rawTitle = p.title && p.title !== p.terminal && !/^t\d+$/.test(p.title) ? p.title : null;
+  const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || rawTitle || p.program?.name || p.mod || "Pane";
+  return p.terminal ? `${name} · ${p.terminal}` : name;
+}
 
 /** @param {string} tab @param {ReturnType<typeof panes>} all */
 function agentTabPane(tab, all) {
@@ -66,7 +236,22 @@ export default class Tabs extends View {
       this.menu.focus.focus();
       return;
     }
+    if (props()?.tabMenu) {
+      this.tabMenu = {
+        request: props().tabMenu,
+        step: "root",
+        targetTab: null,
+        targetPane: null,
+        selectedId: "rename",
+        at: 0,
+        focus: cx.focus_handle(),
+        scroll: ScrollHandle.new(),
+      };
+      this.tabMenu.focus.focus();
+      return;
+    }
     this.pressed = null;
+    this.sending = new Map();
     this.scroll = ScrollHandle.new();
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
     this.shown = [];
@@ -93,6 +278,10 @@ export default class Tabs extends View {
             run("layout.show", { id: "agents" });
             run("layout.resize", { id: "agents", weight: 1 });
             cx.notify();
+          } else if (cmd === "send-tab") {
+            const request = /** @type {any} */ (shared(SEND_TAB_REQUEST));
+            setShared(SEND_TAB_REQUEST, null);
+            if (request) this.sendToTab(request, cx);
           }
         }
       });
@@ -251,6 +440,526 @@ export default class Tabs extends View {
   }
 
   /** @param {string} id @param {string} spaceId */
+  openTabMenu(id, spaceId) {
+    const request = !checking() && !activeTransfer() && sendMenuRequest(id, spaceId);
+    if (request && !hasPendingPark(request.pane, request.terminal)) {
+      openOverlay({ mod: "personal-tabs", kind: "popup", width: 240, props: { tabMenu: request } });
+    } else {
+      openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id, space: spaceId } } });
+    }
+  }
+
+  /** @returns {{ id: string, label: string, kind: string, tabId?: string, paneId?: string, direction?: string }[]} */
+  tabMenuItems() {
+    const tm = this.tabMenu;
+    if (!tm) return [];
+    const req = tm.request;
+    if (tm.step === "root") {
+      const eligible = !activeTransfer() && sendMenuRequest(req.tab, req.space);
+      const canSend = Boolean(eligible && eligible.pane === req.pane
+        && eligible.terminal === req.terminal && eligible.created === req.created
+        && !hasPendingPark(req.pane, req.terminal));
+      return [
+        { id: "rename", label: "Rename", kind: "action" },
+        { id: "new", label: "New tab", kind: "action" },
+        ...(canSend ? [{ id: "send", label: "Send to tab", kind: "submenu" }] : []),
+        { id: "close", label: "Close", kind: "close" },
+      ];
+    }
+    if (activeTransfer() || !sourceMatchesRequest(req) || hasPendingPark(req.pane, req.terminal)) return [];
+    const space = spaces().find(s => s.active && !s.machine && s.id === req.space);
+    const allPanes = panes();
+    if (tm.step === "tabs") {
+      return sendTargets(req.tab, space, allPanes).map(tab => ({
+        id: `tab:${tab.id}`,
+        tabId: tab.id,
+        label: tabMenuTitle(tab, allPanes, space.tabs.indexOf(tab) + 1),
+        kind: "submenu",
+      }));
+    }
+    if (tm.step === "panes") {
+      if (!space.tabs.some(t => t.id === tm.targetTab)) return [];
+      return allPanes.filter(p => p.tab === tm.targetTab && !hasPendingPark(p.pane, p.terminal)).map(p => ({
+        id: `pane:${p.pane}`,
+        paneId: p.pane,
+        label: paneMenuTitle(p),
+        kind: "submenu",
+      }));
+    }
+    if (tm.step === "direction") {
+      const hasTarget = space.tabs.some(t => t.id === tm.targetTab)
+        && allPanes.some(p => p.pane === tm.targetPane && p.tab === tm.targetTab && !hasPendingPark(p.pane, p.terminal));
+      if (!hasTarget) return [];
+      return SEND_DIRECTION_ITEMS.map(([labelText, direction]) => ({
+        id: `dir:${direction}`,
+        direction,
+        label: labelText,
+        kind: "direction",
+      }));
+    }
+    return [];
+  }
+
+  /** @param {{ id: string }[]} list */
+  syncTabMenuSelection(list) {
+    const tm = this.tabMenu;
+    if (!tm || !list.length) {
+      if (tm) { tm.selectedId = null; tm.at = -1; }
+      return -1;
+    }
+    if (!tm.selectedId) {
+      tm.at = -1;
+      return -1;
+    }
+    const idx = list.findIndex(it => it.id === tm.selectedId);
+    tm.at = idx;
+    if (idx < 0) tm.selectedId = null;
+    return idx;
+  }
+
+  tabMenuBack() {
+    const tm = this.tabMenu;
+    if (!tm || tm.step === "root") return false;
+    if (tm.step === "direction") {
+      const destPanes = panes().filter(p => p.tab === tm.targetTab);
+      if (destPanes.length > 1) {
+        tm.step = "panes";
+      } else {
+        tm.step = "tabs";
+        tm.targetTab = null;
+      }
+      tm.targetPane = null;
+    } else if (tm.step === "panes") {
+      tm.step = "tabs";
+      tm.targetTab = null;
+      tm.targetPane = null;
+    } else {
+      tm.step = "root";
+      tm.targetTab = null;
+      tm.targetPane = null;
+    }
+    const list = this.tabMenuItems();
+    tm.selectedId = list[0]?.id ?? null;
+    tm.at = list.length ? 0 : -1;
+    return true;
+  }
+
+  /** @param {number} index @param {string} [expectedId] */
+  chooseTabMenuItem(index, expectedId) {
+    const tm = this.tabMenu;
+    if (!tm) return false;
+    const items = this.tabMenuItems();
+    const item = expectedId ? items.find(it => it.id === expectedId) : items[index];
+    if (!item) {
+      if (expectedId && tm.selectedId === expectedId) { tm.selectedId = null; tm.at = -1; }
+      return false;
+    }
+    const req = tm.request;
+    const close = () => closeOverlay(props()?.overlay);
+    const stale = () => {
+      close();
+      notify({ title: "Tab move cancelled", body: "The source or destination is no longer valid.", level: "warning" });
+    };
+    if (tm.step === "root") {
+      if (!sourceMatchesRequest(req)) { stale(); return false; }
+      if (item.id === "rename") { close(); run("tab.rename", { id: req.tab }); return true; }
+      if (item.id === "new") { close(); run("tab.new", { space: req.space }); return true; }
+      if (item.id === "close") { close(); run("tab.close", { id: req.tab }); return true; }
+      if (item.id === "send") {
+        const eligible = !activeTransfer() && sendMenuRequest(req.tab, req.space);
+        if (!eligible || eligible.pane !== req.pane || eligible.terminal !== req.terminal
+          || eligible.created !== req.created || hasPendingPark(req.pane, req.terminal)) {
+          stale();
+          return false;
+        }
+        tm.step = "tabs";
+        const nextItems = this.tabMenuItems();
+        tm.selectedId = nextItems[0]?.id ?? null;
+        tm.at = nextItems.length ? 0 : -1;
+        return true;
+      }
+      return false;
+    }
+    if (tm.step === "tabs") {
+      const destPanes = panes().filter(p => p.tab === item.tabId && !hasPendingPark(p.pane, p.terminal));
+      if (!destPanes.length) { stale(); return false; }
+      tm.targetTab = item.tabId;
+      if (destPanes.length === 1) {
+        tm.targetPane = destPanes[0].pane;
+        tm.step = "direction";
+      } else {
+        tm.targetPane = null;
+        tm.step = "panes";
+      }
+      const nextItems = this.tabMenuItems();
+      tm.selectedId = nextItems[0]?.id ?? null;
+      tm.at = nextItems.length ? 0 : -1;
+      return true;
+    }
+    if (tm.step === "panes") {
+      if (!panes().some(p => p.pane === item.paneId && p.tab === tm.targetTab && !hasPendingPark(p.pane, p.terminal))) {
+        stale();
+        return false;
+      }
+      tm.targetPane = item.paneId;
+      tm.step = "direction";
+      const nextItems = this.tabMenuItems();
+      tm.selectedId = nextItems[0]?.id ?? null;
+      tm.at = nextItems.length ? 0 : -1;
+      return true;
+    }
+    if (tm.step === "direction") {
+      const request = {
+        space: req.space,
+        tab: req.tab,
+        pane: req.pane,
+        terminal: req.terminal,
+        created: req.created,
+        targetTab: tm.targetTab,
+        targetPane: tm.targetPane,
+        direction: item.direction,
+      };
+      if (activeTransfer() || hasPendingPark(req.pane, req.terminal)
+        || hasPendingPark(tm.targetPane, null) || !validateSendRequest(request)) {
+        stale();
+        return false;
+      }
+      setShared(SEND_TAB_REQUEST, { ...request, at: Date.now() });
+      close();
+      run("personal-tabs.send-tab");
+      return true;
+    }
+    return false;
+  }
+
+  /** @param {string} key */
+  tabMenuKey(key) {
+    const tm = this.tabMenu;
+    if (!tm) return false;
+    const list = this.tabMenuItems();
+    const cur = this.syncTabMenuSelection(list);
+    if (key === "escape") {
+      if (tm.step !== "root") this.tabMenuBack();
+      else closeOverlay(props()?.overlay);
+      return true;
+    }
+    if ((key === "left" || key === "backspace") && tm.step !== "root") {
+      this.tabMenuBack();
+      return true;
+    }
+    if ((key === "up" || key === "down") && list.length) {
+      const next = cur < 0
+        ? (key === "down" ? 0 : list.length - 1)
+        : (cur + (key === "down" ? 1 : list.length - 1)) % list.length;
+      tm.at = next;
+      tm.selectedId = list[next].id;
+      if (list.length > 9) tm.scroll?.scroll_to_item?.(tabMenuScrollIndex(tm.step, next));
+      return true;
+    }
+    if (key === "enter" || (key === "right" && tm.step !== "direction")) {
+      if (!tm.selectedId) return true;
+      this.chooseTabMenuItem(-1, tm.selectedId);
+      return true;
+    }
+    return false;
+  }
+
+  renderTabMenu(t) {
+    const tm = this.tabMenu;
+    const list = this.tabMenuItems();
+    const selectedIdx = this.syncTabMenuSelection(list);
+    const title = tm.step === "tabs" ? "Send to tab" : tm.step === "panes" ? "Choose pane" : tm.step === "direction" ? "Split direction" : null;
+    const itemRows = v_flex().id("tab-send-items").w_full().min_h(0)
+      .when(list.length > 9, el => el.h(300).overflow_y_scrollbar().mode("hover").track_scroll(tm.scroll))
+      .when(tm.step !== "root" && list.length === 0, el => el
+        .child(div().px(8).py(6).text_size(12).text_color(t.dim).child("No longer available")))
+      .children(list.map((it, i) => v_flex()
+        .when(i > 0 && it.kind === "close", el => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+        .child(h_flex().id(`tab-send-item-${i}`).h(31).px(8).gap(9).rounded(7).items_center().justify_between().flex_none()
+          .text_color(t.foreground).when(i === selectedIdx, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
+          .on_click((_e, cx) => { this.chooseTabMenuItem(i, it.id); cx.notify(); })
+          .child(div().flex_1().min_w(0).truncate().child(it.label))
+          .when(it.kind === "submenu", el => el.child(div().flex_none().text_color(t.dim).child("›"))))));
+    return v_flex().id("tab-send-menu").track_focus(tm.focus).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
+      .on_key_down((e, cx) => {
+        if (!this.tabMenuKey(e.key)) return;
+        cx.stop_propagation();
+        cx.notify();
+      })
+      .when(Boolean(title), el => el
+        .child(h_flex().id("tab-send-back").h(28).px(8).gap(6).rounded(7).items_center().flex_none()
+          .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+          .on_click((_e, cx) => { this.tabMenuBack(); cx.notify(); })
+          .child(div().flex_none().child("‹"))
+          .child(div().flex_1().min_w(0).truncate().font_medium().child(title)))
+        .child(div().mx(7).my(4).h(1).bg(t.border)))
+      .child(itemRows);
+  }
+
+  /** @param {{ space: string, tab: string, pane: string, terminal: string, created: number, targetTab: string, targetPane: string, direction: string }} request @param {import("gpui-kit").Context} cx */
+  sendToTab(request, cx) {
+    if (checking()) return false;
+    // Serialize ALL Send/transfer operations globally, even disjoint ones.
+    if (activeTransfer()) return false;
+    const valid = validateSendRequest(request);
+    if (!valid) return false;
+    if (hasPendingPark(request.pane, request.terminal) || hasPendingPark(request.targetPane, valid.target.terminal)) return false;
+    if (!this.sending) this.sending = new Map();
+    const now = Date.now();
+    for (const [id, entry] of this.sending) {
+      if (entry.deadline <= now) this.sending.delete(id);
+    }
+    if (this.sending.size > 0) return false;
+
+    const { space, source, term, agent } = valid;
+    const keepPlace = request.direction === "up" || request.direction === "down" ? "down" : "right";
+    const needSwap = request.direction === "left" || request.direction === "up";
+    const token = nextTransferToken();
+    const opId = Symbol("send-tab");
+    const op = {
+      token,
+      terminal: request.terminal,
+      pane: request.pane,
+      targetPane: request.targetPane,
+      deadline: now + SEND_TIMEOUT_MS,
+    };
+    this.sending.set(opId, op);
+    setShared(ACTIVE_TRANSFER_KEY, {
+      token,
+      kind: "send",
+      space: request.space,
+      tab: request.tab,
+      pane: request.pane,
+      terminal: request.terminal,
+      created: request.created,
+      targetTab: request.targetTab,
+      targetPane: request.targetPane,
+      direction: request.direction,
+      at: now,
+      until: op.deadline,
+    });
+    setPendingPark(source.pane, {
+      terminal: source.terminal,
+      created: term.created_ms,
+      at: now,
+      until: op.deadline,
+      token,
+    });
+
+    let active = true;
+    const cleanupLocal = () => {
+      this.sending.delete(opId);
+      clearPendingPark(source.pane, token);
+    };
+    const finish = () => {
+      active = false;
+      cleanupLocal();
+      releaseTransfer(token);
+      return false;
+    };
+    const isOwned = deadline => {
+      if (!active) return false;
+      if (Date.now() >= deadline) {
+        if (liveTerminal(request.terminal, request.created) && !panes().some(p => p.terminal === request.terminal)) {
+          notify({ title: "Agent kept in Workers", body: "Moving the agent timed out; reopen it from Workers.", level: "warning" });
+        }
+        finish();
+        return false;
+      }
+      const transfer = activeTransfer();
+      if (!transfer || transfer.token !== token) {
+        active = false;
+        cleanupLocal();
+        return false;
+      }
+      return true;
+    };
+    const activeSpace = () => spaces().find(s => s.active && !s.machine && s.id === request.space);
+    const keptInWorkers = body => notify({ title: "Agent kept in Workers", body, level: "warning" });
+
+    const live = new Map(terminals().filter(t => t.state === "live").map(t => [t.address, t.created_ms]));
+    const records = Object.fromEntries(Object.entries(shared(PARKED_WORKERS_KEY) ?? {})
+      .filter(([address, record]) => live.has(address) && live.get(address) === record?.created));
+    records[source.terminal] = {
+      space: space.id, created: term.created_ms, pane: source.pane,
+      name: source.name || agent?.pane_name || source.program?.name,
+      app: agent?.app ?? source.app, program: agent?.program ?? source.program,
+    };
+    setShared(PARKED_WORKERS_KEY, records);
+    run("terminal.park", { terminal: source.terminal });
+
+    let parkDeadline = Date.now() + SEND_TIMEOUT_MS;
+    let focusIssued = false;
+    let focusRetried = false;
+    let focusDeadline = 0;
+    let keepDeadline = 0;
+
+    const waitForKeep = () => {
+      if (!active) return;
+      if (Date.now() >= keepDeadline) {
+        if (liveTerminal(request.terminal, request.created)) {
+          if (panes().some(p => p.terminal === request.terminal)) {
+            notify({ title: "Could not verify agent placement", body: "The move timed out. The terminal is still live.", level: "warning" });
+          } else {
+            keptInWorkers("Moving the agent timed out; reopen it from Workers.");
+          }
+        }
+        finish();
+        return;
+      }
+      const transfer = activeTransfer();
+      if (!transfer || transfer.token !== token) {
+        active = false;
+        cleanupLocal();
+        return;
+      }
+      const rows = panes();
+      const attached = rows.find(p => p.terminal === request.terminal);
+      if (!attached) {
+        if (Date.now() < keepDeadline && liveTerminal(request.terminal, request.created)) {
+          cx.timer.after(SEND_POLL_MS, waitForKeep);
+          return;
+        }
+        if (liveTerminal(request.terminal, request.created)) {
+          keptInWorkers("Moving the agent timed out; reopen it from Workers.");
+        }
+        finish();
+        return;
+      }
+      if (!liveTerminal(request.terminal, request.created)) {
+        notify({
+          title: "Could not verify agent placement",
+          body: "The agent identity changed while attaching.",
+          level: "warning",
+        });
+        finish();
+        return;
+      }
+      const currentSpace = activeSpace();
+      const attachedSpace = spaces().find(s => s.tabs.some(t => t.id === attached.tab));
+      const inRequestedScope = Boolean(
+        currentSpace
+        && attachedSpace?.id === request.space
+        && attached.tab === request.targetTab
+        && attached.pane !== request.pane
+        && attached.pane !== request.targetPane
+      );
+      const destPane = rows.find(p => p.pane === request.targetPane && p.tab === request.targetTab);
+      if (!inRequestedScope || !destPane) {
+        notify({
+          title: "Agent attached elsewhere",
+          body: !inRequestedScope
+            ? "The terminal stayed live in a different tab or Space."
+            : "The destination pane changed before placement could be verified.",
+          level: "warning",
+        });
+        finish();
+        return;
+      }
+      if (!needSwap) {
+        finish();
+        return;
+      }
+      const targetTabActive = Boolean(currentSpace.tabs.some(t => t.id === request.targetTab && t.active));
+      if (!targetTabActive) {
+        notify({
+          title: "Agent attached without swap",
+          body: "Could not verify the requested tab to complete the swap.",
+          level: "warning",
+        });
+        finish();
+        return;
+      }
+      run("pane.swap", { pane: attached.pane, target: request.targetPane });
+      finish();
+    };
+
+    const focusAndKeep = () => {
+      if (!isOwned(focusIssued ? focusDeadline : parkDeadline)) return;
+      if (!liveTerminal(request.terminal, request.created)) { finish(); return; }
+      const rows = panes();
+      if (rows.some(p => p.terminal === request.terminal)) { finish(); return; }
+      const currentSpace = activeSpace();
+      const destTabActive = currentSpace?.tabs.some(t => t.id === request.targetTab && t.active);
+      const destPane = rows.find(p => p.pane === request.targetPane && p.tab === request.targetTab);
+      if (!currentSpace || !destPane || hasPendingPark(request.targetPane, destPane.terminal)) {
+        keptInWorkers("The destination pane is no longer active.");
+        finish();
+        return;
+      }
+      if (!focusIssued) {
+        focusIssued = true;
+        focusDeadline = Date.now() + SEND_TIMEOUT_MS;
+        op.deadline = focusDeadline;
+        if (!refreshTransfer(token, focusDeadline)) { active = false; cleanupLocal(); return; }
+        if (!destTabActive) run("tab.select", { id: request.targetTab });
+        run("pane.focus", { pane: request.targetPane });
+      }
+      if (!isOwned(focusDeadline)) return;
+      const afterRows = panes();
+      const afterSpace = activeSpace();
+      const afterActive = afterSpace?.tabs.some(t => t.id === request.targetTab && t.active);
+      const afterFocused = afterRows.some(p => p.pane === request.targetPane && p.tab === request.targetTab && p.focused);
+      const afterDest = afterRows.find(p => p.pane === request.targetPane && p.tab === request.targetTab);
+      if (!afterSpace || !afterDest || hasPendingPark(request.targetPane, afterDest.terminal)) {
+        keptInWorkers("The destination pane is no longer active.");
+        finish();
+        return;
+      }
+      if (!afterActive || !afterFocused) {
+        if (afterActive && !afterFocused && !focusRetried) {
+          focusRetried = true;
+          run("pane.focus", { pane: request.targetPane });
+        }
+        if (Date.now() < focusDeadline) {
+          cx.timer.after(SEND_POLL_MS, focusAndKeep);
+          return;
+        }
+        keptInWorkers("The destination pane could not be focused.");
+        finish();
+        return;
+      }
+      if (!liveTerminal(request.terminal, request.created) || afterRows.some(p => p.terminal === request.terminal)) {
+        finish();
+        return;
+      }
+      keepDeadline = Date.now() + SEND_TIMEOUT_MS;
+      op.deadline = keepDeadline;
+      if (!refreshTransfer(token, keepDeadline)) { active = false; cleanupLocal(); return; }
+      run("terminal.keep", { terminal: request.terminal, place: keepPlace });
+      cx.timer.after(SEND_POLL_MS, waitForKeep);
+    };
+
+    const waitForPark = () => {
+      if (!active) return;
+      const transfer = activeTransfer();
+      if (Date.now() >= parkDeadline) {
+        if (!panes().some(p => p.pane === request.pane) && liveTerminal(request.terminal, request.created)) {
+          keptInWorkers("Moving the agent timed out; reopen it from Workers.");
+        }
+        finish();
+        return;
+      }
+      if (!transfer || transfer.token !== token) {
+        active = false;
+        cleanupLocal();
+        return;
+      }
+      if (!liveTerminal(request.terminal, request.created)) { finish(); return; }
+      const rows = panes();
+      if (rows.some(p => p.terminal === request.terminal && p.pane !== request.pane)) { finish(); return; }
+      if (rows.some(p => p.pane === request.pane)) {
+        cx.timer.after(SEND_POLL_MS, waitForPark);
+        return;
+      }
+      focusAndKeep();
+    };
+
+    cx.timer.after(SEND_POLL_MS, waitForPark);
+    return true;
+  }
+
+  /** @param {string} id @param {string} spaceId */
   closeTab(id, spaceId) {
     if (checking()) return;
     const space = spaces().find(s => s.active && s.id === spaceId);
@@ -273,6 +982,7 @@ export default class Tabs extends View {
   render(cx) {
     const t = theme();
     if (this.menu) return this.renderMenu(t);
+    if (this.tabMenu) return this.renderTabMenu(t);
     const space = spaces().find(p => p.active);
     const shown = space?.tabs ?? [];
     const active = shown.findIndex(tab => tab.active);
@@ -360,7 +1070,7 @@ export default class Tabs extends View {
           if (from && from !== c.id && shown.some(tab => tab.id === from)) run("tab.move", { id: from, index: i + 1 });
           else run("tab.select", { id: c.id });
         })
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openTabMenu(c.id, space.id); })
         .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
           .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
         .child(div().min_w(0).max_w(170).truncate().child(name))

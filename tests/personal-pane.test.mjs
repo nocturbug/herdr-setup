@@ -36,7 +36,7 @@ function fixture({ plain = false, mixed = false, last = false } = {}) {
       }
       if (command === 'pane.focus') panes.forEach(p => { p.focused = p.pane === args.pane; });
       if (command === 'terminal.keep') {
-        assert.equal(args.place, 'right');
+        assert.ok(['right', 'down'].includes(args.place));
         assert.ok(!panes.some(p => p.terminal === args.terminal));
         panes.push({ pane: 'docked', tab: panes.find(p => p.focused).tab, terminal: args.terminal });
       }
@@ -47,11 +47,11 @@ function fixture({ plain = false, mixed = false, last = false } = {}) {
   const Tabs = load(tabsSource, context);
   return {
     close: pane => new Pane().closePane(pane, cx), render: () => { header = undefined; new Pane().render(); },
-    dropTab(id, to, distance = 50) {
+    dropTab(id, to, distance = 50, direction = 'right') {
       space.tabs.forEach(t => { t.active = t.id === 'tab2'; });
       header = to;
       new Tabs().pressTab(id, space, { click_count: 1, position: { x: 10, y: 10 } });
-      new Pane().dropTab({ position: { x: 10, y: 10 + distance } }, cx);
+      new Pane().dropTab({ position: { x: 10, y: 10 + distance } }, cx, direction);
     },
     closeTab(id) {
       new Tabs().closeTab(id, space.id);
@@ -127,6 +127,14 @@ test('a failed park does not permanently block a pane as a drag destination', ()
   qa.tick();
   assert.deepEqual(qa.remainingPanes(), ['p2', 'docked']);
   assert.deepEqual(qa.warnings, []);
+});
+
+test('dropping below a pane uses a vertical split', () => {
+  const qa = fixture();
+  qa.dropTab('tab1', 'p2', 50, 'down');
+  qa.settle();
+  qa.tick();
+  assert.deepEqual(qa.commands.at(-1), ['terminal.keep', { terminal: 't1', place: 'down' }]);
 });
 
 test('drag ignores ordinary tabs and short presses; losing the target keeps the session live', () => {
