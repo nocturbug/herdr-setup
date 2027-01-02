@@ -7,6 +7,15 @@ import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarM
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 const TAB_HEIGHT = 35;
+const HIDE_TAB = "personal.pane.hide-tab";
+const TAB_DRAG = "personal.pane.tab-drag";
+
+/** @param {string} tab @param {ReturnType<typeof panes>} all */
+function agentTabPane(tab, all) {
+  const rows = all.filter(p => p.tab === tab);
+  const p = rows[0];
+  return rows.length === 1 && p.terminal && (p.program?.agent || p.status) ? p : null;
+}
 
 // A tab Herdr named (unnamed, or after its program) follows its agent's live
 // title, as the agents list does; a name the person gave stays.
@@ -241,6 +250,26 @@ export default class Tabs extends View {
       }));
   }
 
+  /** @param {string} id @param {string} spaceId */
+  closeTab(id, spaceId) {
+    if (checking()) return;
+    const space = spaces().find(s => s.active && s.id === spaceId);
+    if (!space?.tabs.some(t => t.id === id && t.active)) return;
+    const p = !space.machine && agentTabPane(id, panes());
+    if (!p) return run("tab.close", { id });
+    setShared(HIDE_TAB, { space: space.id, tab: id, pane: p.pane });
+    run("personal-pane.hide-tab");
+  }
+
+  /** @param {string} id @param {ReturnType<typeof spaces>[number]} space @param {import("gpui-kit").MouseButtonEvent} e */
+  pressTab(id, space, e) {
+    this.pressed = id;
+    const source = !space.machine && e.click_count === 1 && agentTabPane(id, panes());
+    if (source) setShared(TAB_DRAG, { space: space.id, tab: id, pane: source.pane, terminal: source.terminal, start: e.position, at: Date.now() });
+    else if (shared(TAB_DRAG)) setShared(TAB_DRAG, null);
+    if (e.click_count === 2) run("tab.rename", { id });
+  }
+
   render(cx) {
     const t = theme();
     if (this.menu) return this.renderMenu(t);
@@ -312,6 +341,7 @@ export default class Tabs extends View {
     const closeInk = sheetColor && mix(sheetColor, sheetInk, 0.78);
     const foot = side => svg(`mods/personal-tabs/foot-${side}.svg`).size(9).absolute().bottom(0).text_color(sheetColor ?? t.background);
     const item = (c, i) => {
+      const agent = space && !space.machine && agentTabPane(c.id, allPanes);
       const lead = allPanes.find(p => p.tab === c.id && p.program?.agent) ?? allPanes.find(p => p.tab === c.id);
       const program = lead?.program;
       const name = label(c, lead);
@@ -321,9 +351,10 @@ export default class Tabs extends View {
       const tab = h_flex().id(`tab-${c.id}`).h(TAB_HEIGHT).px(squeeze ? 4 : 13).gap(squeeze ? 4 : 7).rounded_t(9).items_center().flex_none().text_size(12.5)
         .when(c.active, el => el.bg(sheetColor ?? t.background).font_medium()
           .when(Number.isFinite(tabWidth), tab => tab.max_w(Math.max(0, tabWidth - (compact ? 0 : 18))).tooltip(name)))
+        .when(Boolean(agent) && (space?.tabs.length ?? 0) > 1, el => el.tooltip(`${name} · Drag onto another tab's pane header to split`))
         .when(!programSheet, el => el.hover(s => s.bg(t.hover)))
         .text_color(ink)
-        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = c.id; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
+        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressTab(c.id, space, e); })
         .on_mouse_up("left", () => {
           const from = this.pressed; this.pressed = null;
           if (from && from !== c.id && shown.some(tab => tab.id === from)) run("tab.move", { id: from, index: i + 1 });
@@ -337,8 +368,9 @@ export default class Tabs extends View {
         .when(!squeeze && c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
         .when(!squeeze && (c.status === "blocked" || c.status === "done"), el => el.child(div().size(6).rounded(3).bg(t[c.status])))
         .when(c.active && !squeeze, el => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk ?? t.dim).hover(s => s.text_color(ink))
-          .accessibility_label("Close tab").tooltip("Close tab")
-          .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
+          .accessibility_label(agent ? "Hide agent tab" : "Close tab")
+          .tooltip(agent ? "Hide tab; agent keeps running" : "Close tab")
+          .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); this.closeTab(c.id, space.id); }).child(svg("mods/pane/close.svg").size(12))));
       return h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_start().flex_none()
         .when(c.active && !compact, el => el.px(9))
         // A rename or status dot on this or an earlier tab can push the active one out.
@@ -392,6 +424,14 @@ export default class Tabs extends View {
         cx.notify();
       })
       .on_window_mouse_move(e => { if (e.pressed_button !== "left") this.pressed = null; })
+      .on_window_mouse_up("left", (_e, cx) => {
+        const drag = /** @type {{ at: number } | null} */ (shared(TAB_DRAG));
+        // The destination header gets the release before this cleanup runs.
+        if (drag) cx.timer.after(0, () => {
+          if (/** @type {{ at: number } | null} */ (shared(TAB_DRAG))?.at === drag.at) setShared(TAB_DRAG, null);
+        });
+      })
+      .on_mouse_down_out(() => { if (shared(TAB_DRAG)) setShared(TAB_DRAG, null); })
       .on_mouse_up("left", () => { this.pressed = null; })
       .on_scroll_wheel((e, cx) => { this.wheel(e); this.measure(cx); })
       .when(Boolean(sidebar?.hidden), el => el.child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()

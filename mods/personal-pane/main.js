@@ -1,10 +1,20 @@
 import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex } from "gpui-base";
-import { agents, panes, props, run, theme, home, spaces, terminals, shared, setShared, notify, checking } from "herdr";
+import { agents, panes, props, run, theme, home, spaces, terminals, shared, setShared, notify, checking, nextCommand } from "herdr";
 // Herdr resolves modules within each mod directory. Shared with workers/model.js.
 const PARKED_WORKERS_KEY = "personal.workers.parked.v1";
+const HIDE_TAB = "personal.pane.hide-tab";
+const TAB_DRAG = "personal.pane.tab-drag";
 // Shared across headers while native park requests are still pending.
 const parking = new Map();
+
+function isParking(pane) {
+  const at = parking.get(pane);
+  if (at === undefined) return false;
+  if (Date.now() - at < 2000) return true;
+  parking.delete(pane);
+  return false;
+}
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -38,16 +48,74 @@ function programInk(theme, background) {
 }
 
 export default class Pane extends View {
-  init() { this.hovered = false; }
+  init(_props, cx) {
+    this.hovered = false;
+    if (!checking()) cx.spawn(async cx => {
+      for (;;) if (await nextCommand() === "hide-tab") this.hideTab(cx);
+    });
+  }
 
-  closePane(pane, cx) {
+  hideTab(cx) {
+    if (checking()) return;
+    const request = shared(HIDE_TAB);
+    const pane = props()?.pane;
+    if (!request || request.pane !== pane) return;
+    setShared(HIDE_TAB, null);
+    const current = spaces().find(s => s.active && !s.machine && s.id === request.space);
+    const rows = panes().filter(p => p.tab === request.tab);
+    if (!current?.tabs.some(t => t.id === request.tab && t.active) || rows.length !== 1 || rows[0].pane !== pane) return;
+    this.closePane(pane, cx, true);
+  }
+
+  /** @param {import("gpui-kit").MouseButtonEvent} e @param {import("gpui-kit").Context} cx */
+  dropTab(e, cx) {
+    if (checking()) return;
+    const drag = shared(TAB_DRAG);
+    if (!drag || Date.now() - drag.at > 30_000
+      || Math.hypot(e.position.x - drag.start.x, e.position.y - drag.start.y) < 8) return;
+    const active = () => spaces().find(s => s.active && !s.machine && s.id === drag.space);
+    const all = panes();
+    const target = all.find(p => p.pane === props()?.pane);
+    const source = all.filter(p => p.tab === drag.tab);
+    const space = active();
+    if (!target || isParking(target.pane) || target.tab === drag.tab || !space?.tabs.some(t => t.id === target.tab && t.active)
+      || !space.tabs.some(t => t.id === drag.tab) || source.length !== 1
+      || source[0].pane !== drag.pane || source[0].terminal !== drag.terminal) return;
+    setShared(TAB_DRAG, null);
+    this.closePane(drag.pane, cx, true, (terminal) => {
+      const created = terminal.created_ms;
+      const deadline = Date.now() + 2000;
+      const settle = () => {
+        const rows = panes();
+        const live = terminals().some(t => t.address === drag.terminal && t.created_ms === created && t.state === "live");
+        if (!live || rows.some(p => p.terminal === drag.terminal && p.pane !== drag.pane)) return;
+        if (rows.some(p => p.pane === drag.pane)) {
+          if (Date.now() < deadline) cx.timer.after(40, settle);
+          return;
+        }
+        if (isParking(target.pane) || !active()?.tabs.some(t => t.id === target.tab && t.active)
+          || !rows.some(p => p.pane === target.pane && p.tab === target.tab)) {
+          notify({ title: "Agent kept in Workers", body: "The destination pane is no longer active.", level: "warning" });
+          return;
+        }
+        run("pane.focus", { pane: target.pane });
+        if (panes().some(p => p.pane === target.pane && p.focused)) run("terminal.keep", { terminal: drag.terminal, place: "right" });
+      };
+      // ponytail: bounded checks of native park; if late, Workers can still reopen it.
+      cx.timer.after(40, settle);
+    });
+  }
+
+  /** @param {string} pane @param {import("gpui-kit").Context} cx @param {boolean} [agentOnly]
+   * @param {(terminal: ReturnType<typeof terminals>[number]) => void} [afterPark] */
+  closePane(pane, cx, agentOnly = false, afterPark) {
     if (checking()) return;
     const all = panes();
     const p = all.find(p => p.pane === pane);
     if (!p) return;
     const agent = p.terminal && agents().find(a => a.address === p.terminal);
     if (!p.terminal || (!agent && !p.program?.agent && !p.status)) {
-      run("pane.close", { pane });
+      if (!agentOnly) run("pane.close", { pane });
       return;
     }
     const space = spaces().find(s => s.tabs.some(tab => tab.id === p.tab));
@@ -59,9 +127,9 @@ export default class Pane extends View {
       if (!all.some(row => row.pane === pending)) parking.delete(pending);
     }
     const now = Date.now();
-    if (now - (parking.get(pane) ?? 0) < 2000) return;
+    if (isParking(pane)) return;
     parking.set(pane, now);
-    const wouldRemoveSpace = (scope, rows) => !rows.some(row => !parking.has(row.pane)
+    const wouldRemoveSpace = (scope, rows) => !rows.some(row => !isParking(row.pane)
       && scope?.tabs.some(tab => tab.id === row.tab));
     const cancel = () => {
       parking.delete(pane);
@@ -70,6 +138,7 @@ export default class Pane extends View {
     const park = () => {
       const current = panes();
       if (!current.some(row => row.pane === pane && row.terminal === p.terminal && row.tab === p.tab)
+        || (afterPark && current.filter(row => row.tab === p.tab).length !== 1)
         || wouldRemoveSpace(spaces().find(s => s.id === space.id), current)) return cancel();
       const live = new Map(terminals().filter(t => t.state === "live").map(t => [t.address, t.created_ms]));
       if (live.get(p.terminal) !== terminal.created_ms) return cancel();
@@ -82,6 +151,7 @@ export default class Pane extends View {
       };
       setShared(PARKED_WORKERS_KEY, records);
       run("terminal.park", { terminal: p.terminal });
+      afterPark?.(terminal);
     };
     if (wouldRemoveSpace(space, all)) {
       // Herdr removes a Space when its final pane goes away. Keep Workers accessible there.
@@ -139,6 +209,7 @@ export default class Pane extends View {
       .when(!background, el => el.bg(t.background))
       .text_size(12.5)
       .on_hover((hovered, cx) => { this.hovered = hovered; cx.notify(); })
+      .on_mouse_up("left", (e, cx) => this.dropTab(e, cx))
       .on_click(() => run("pane.focus", { pane }))
       .when(Boolean(pic), (el) => el.child(div().flex_none().opacity(p.focused || background ? 1 : 0.6).child(pic)))
       .child(div().flex_none().truncate().max_w(260).font_medium().text_color(p.focused ? t.foreground : t.muted).child(name))
