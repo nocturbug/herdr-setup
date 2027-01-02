@@ -1,7 +1,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { Button, v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, agents, panes, terminals, theme, run, checking, nextCommand, layout, window, props, exec, home } from "herdr";
-import { workersInSpace, workerRows, resolveWorkerAction, workerActions, activeTabIdOf } from "./model.js";
+import { spaces, agents, panes, terminals, theme, run, checking, nextCommand, layout, window, props, exec, home, shared } from "herdr";
+import { workersInSpace, workerRows, resolveWorkerAction, workerActions, activeTabIdOf, PARKED_WORKERS_KEY } from "./model.js";
 import { isAgyWorker, parseAgyQuota, agyCliPath } from "./agy-quota.js";
 
 const AGY_QUOTA_MIN_INTERVAL_MS = 60_000;
@@ -53,6 +53,7 @@ export default class Workers extends View {
     this.scroll = ScrollHandle.new();
     this.filterBySpace = new Map();
     this.selectedBySpace = new Map();
+    this.confirmClose = null;
     this.actionError = null;
     this.agyQuota = {
       inFlight: false,
@@ -89,6 +90,7 @@ export default class Workers extends View {
   setFilter(spaceId, value, cx) {
     if (!spaceId) return;
     this.filterBySpace.set(spaceId, value);
+    this.confirmClose = null;
     this.actionError = null;
     cx.notify();
   }
@@ -96,6 +98,7 @@ export default class Workers extends View {
   selectWorker(spaceId, address, cx) {
     if (!spaceId) return;
     this.selectedBySpace.set(spaceId, address);
+    this.confirmClose = null;
     this.actionError = null;
     cx.notify();
     this.maybeFetchSelectedAgyQuota(cx);
@@ -106,7 +109,7 @@ export default class Workers extends View {
     const space = spaces().find((s) => s.active) ?? null;
     const addr = space ? this.selectedBySpace.get(space.id) ?? null : null;
     if (!space || !addr) return;
-    const workers = workersInSpace(space, agents(), panes(), terminals());
+    const workers = workersInSpace(space, agents(), panes(), terminals(), shared(PARKED_WORKERS_KEY));
     const selected = workers.find((w) => w.address === addr) ?? null;
     if (!selected || !isAgyWorker(selected)) return;
     this.fetchAgyQuota(cx);
@@ -240,15 +243,20 @@ export default class Workers extends View {
   }
 
   triggerAction(action, selectedAddress, selectionSpaceId, cx) {
+    if (checking()) return;
     const activeSpace = spaces().find((s) => s.active) ?? null;
+    const pending = this.confirmClose;
+    this.confirmClose = null;
+    if (action === "cancel-close") return cx.notify();
     const resolution = resolveWorkerAction(
-      action,
+      action === "confirm-close" ? "close" : action,
       selectedAddress,
       selectionSpaceId,
       activeSpace,
       agents(),
       panes(),
       terminals(),
+      shared(PARKED_WORKERS_KEY),
     );
     if (!resolution.ok) {
       this.actionError = resolution.reason === "already-open"
@@ -258,6 +266,14 @@ export default class Workers extends View {
       return;
     }
     this.actionError = null;
+    const { address, created } = resolution.target;
+    if (action === "close") {
+      this.confirmClose = { space: selectionSpaceId, address, created };
+      return cx.notify();
+    }
+    if (action === "confirm-close" && (pending?.space !== selectionSpaceId
+      || pending.address !== address || pending.created !== created
+      || this.selectedBySpace.get(selectionSpaceId) !== address)) return cx.notify();
     run(resolution.command, resolution.args);
     cx.notify();
   }
@@ -277,7 +293,7 @@ export default class Workers extends View {
     const allAgents = agents();
     const allPanes = panes();
     const allTerminals = terminals();
-    const workers = workersInSpace(space, allAgents, allPanes, allTerminals);
+    const workers = workersInSpace(space, allAgents, allPanes, allTerminals, shared(PARKED_WORKERS_KEY));
     const filter = this.getFilter(space?.id);
     const { counts, groups } = workerRows(space, workers, filter);
 
@@ -503,8 +519,13 @@ export default class Workers extends View {
           .when(Boolean(selectedWorker), (el) => {
             const w = selectedWorker;
             const kindLabel = w.kind === "delegated" ? "Delegasi" : "Agent langsung";
-            const tabLabel = selectedTab ? (selectedTab.named ? selectedTab.name : `Tab ${selectedTab.name}`) : w.tab;
-            const actions = workerActions(w, activeTabId);
+            const tabLabel = w.parked ? "Background" : selectedTab ? (selectedTab.named ? selectedTab.name : `Tab ${selectedTab.name}`) : w.tab;
+            const pending = this.confirmClose;
+            const confirming = w.parked && pending?.space === space?.id
+              && pending?.address === w.address && pending?.created === w.created;
+            const actions = confirming
+              ? [{ id: "confirm-close", label: "Stop agent" }, { id: "cancel-close", label: "Cancel" }]
+              : workerActions(w, activeTabId);
             const showAgyQuota = isAgyWorker(w);
             return el.child(
               v_flex()
@@ -550,17 +571,20 @@ export default class Workers extends View {
                 .when(Boolean(this.actionError), (inner) =>
                   inner.child(div().text_size(11).text_color(t.blocked).child(this.actionError)),
                 )
+                .when(confirming, (inner) =>
+                  inner.child(div().text_size(11).text_color(t.foreground).child("Stop this agent? Its sub-agents may stop too.")),
+                )
                 .when(actions.length > 0, (inner) =>
                   inner.child(
                     h_flex()
                       .pt(2)
-                      .gap(8)
+                      .gap(4)
                       .children(
                         actions.map((act) => {
                           const isOpen = act.id === "open";
                           return Button.new(`workers-${act.id}`)
                             .h(26)
-                            .px(10)
+                            .px(7)
                             .rounded(6)
                             .flex()
                             .items_center()

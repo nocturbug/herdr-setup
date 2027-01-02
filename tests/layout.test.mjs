@@ -75,7 +75,7 @@ test('tabs uses personal-tabs mod and main terminal block stays intact', () => {
   assert.ok(main);
   assert.equal(main.type, 'block');
   assert.equal(main.content?.tab, 'active');
-  assert.equal(main.content?.pane?.header?.content?.mod, 'sheet-pane');
+  assert.equal(main.content?.pane?.header?.content?.mod, 'personal-pane');
 });
 
 test('left sidebar agents node uses personal-agents with min 36 while spaces, sidebar-top, and sidebar-footer keep sheet-side', () => {

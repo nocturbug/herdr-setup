@@ -7,7 +7,7 @@ A personal Herdr layout with a collapsible left Agents section, a 9Router quota 
 **What you see:**
 - **Left sidebar (`sidebar`):** Shipped `sidebar-top` (46px), Spaces and the `personal-agents` clone under `sidebar-lists`, a 200px `quota` block (`mods/router-quota`, shrinking to 44px in rail mode `< 160px`), and the shipped `sidebar-footer` (32px). Collapse shrinks just Agents; Hide releases its space to Spaces. Recover from the palette with `Show and expand Agents (left sidebar)`.
 - **Top bar (`tabs`):** Cloned `mods/personal-tabs` (46px, `window_drag: true`) showing space tabs, the `+` button, and `Files`, `Changes`, and `Workers` panel buttons, followed by native Windows caption controls. The Kanban… button sits after Workers and opens the same dialog as the command palette; it does not create a tab.
-- **Main area (`main`):** Unmodified active tab terminal surface (`content.tab: "active"`) with `sheet-pane` headers.
+- **Main area (`main`):** Active tab terminal surface (`content.tab: "active"`) with `personal-pane` headers cloned from `sheet-pane`. X hides a live agent's pane; Workers > Background can reopen or stop the same terminal. Workers replaces the pane if it was the Space's last one.
 - **Right panel (`panel` / `panel-body`, default 368px):** Stack with `files`, `changes`, and `workers` (`mods/workers`, `bare: true`).
 
 **How it behaves:**

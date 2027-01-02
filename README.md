@@ -44,6 +44,7 @@ Native Chat/TUI switching inside Herdr is planned, not installed. It will not op
 - Internal Hermes sub-agents without a live `herdr-core` terminal are not exposed by `terminals()` and are not shown or fabricated.
 - Derives `Agent langsung` (`kind === 'direct'`) vs `Delegasi` (`kind === 'delegated'`) whenever an actual `parent` address exists—even if the parent is not visible or belongs to another tab—while drawing tree `parent` edges only within the same tab.
 - The direct Hermes orchestrator shows no terminal actions when its pane is on the active tab. Other workers without a pane show one `Peek` action (`terminal.peek`); workers with a pane show `Open terminal` (`pane.focus`) and `Peek`. Actions recheck the live target before dispatch and never send terminal input automatically.
+- The X in an agent's pane header hides the pane without stopping its terminal. In that Space, select the agent under Workers > Background: `Open terminal` reattaches the same session, `Peek` opens it temporarily, and `Close agent` stops it after confirmation. If that is the last pane in the Space, Workers takes its place. Tab close, Space close, and default shortcuts keep their native behavior. Hidden terminals are not marked for cold-start recovery by Herdr's `terminal.park`.
 - Selecting a local Antigravity/AGY worker shows account-level 5-hour and weekly quota from `agy usage --json`, refreshed at most once per minute while relevant. This uses the local CLI account, independent of the 9Router widget; other agents do not show quota bars.
 - Narrow-screen fallback: `mods/personal-tabs/mod.json` registers `Toggle Workers panel` (`personal-tabs.toggle-workers`) in the command palette while preserving Windows caption buttons.
 
@@ -96,8 +97,8 @@ node --test tests/*.test.mjs
 ```
 
 ### Install into Active Herdr Home (`~/.config/herdr-app`)
-1. Back up any existing custom `layouts/personal*` or `mods/{router-quota,workers,personal-tabs,personal-agents,kanban}` files (preserve any existing `mods/router-quota/config.local.json`).
-2. Copy `mods/{router-quota,workers,personal-tabs,personal-agents,kanban}` and `layouts/personal.{json,svg}` to the matching paths under `~/.config/herdr-app/` (do not copy `tests/`, `.backup/`, `.qa/`, or `.hermes/`). Keep the existing Hermes Kanban database; do not copy the QA board.
+1. Back up any existing custom `layouts/personal*` or `mods/{router-quota,workers,personal-tabs,personal-agents,kanban,personal-pane}` files (preserve any existing `mods/router-quota/config.local.json`).
+2. Copy `mods/{router-quota,workers,personal-tabs,personal-agents,kanban,personal-pane}` and `layouts/personal.{json,svg}` to the matching paths under `~/.config/herdr-app/` (do not copy `tests/`, `.backup/`, `.qa/`, or `.hermes/`). Keep the existing Hermes Kanban database; do not copy the QA board.
 3. Ensure `~/.config/herdr-app/mods/router-quota/config.local.json` exists with your authorized origin (see `mods/router-quota/config.example.json`; `{"baseUrl":"http://192.168.100.10:20128","refreshSeconds":60}` without committing secrets).
 4. Validate each mod and switch layout:
    ```sh
@@ -106,6 +107,7 @@ node --test tests/*.test.mjs
    herdr-app check ~/.config/herdr-app/mods/personal-tabs
    herdr-app check ~/.config/herdr-app/mods/personal-agents
    herdr-app check ~/.config/herdr-app/mods/kanban
+   herdr-app check ~/.config/herdr-app/mods/personal-pane
    herdr-app do layout.switch '{"name":"personal"}'
    herdr-app status
    ```
@@ -117,4 +119,4 @@ node --test tests/*.test.mjs
    herdr-app do layout.switch '{"name":"main"}'
    herdr-app status
    ```
-2. Optionally remove `~/.config/herdr-app/layouts/personal.{json,svg}` and `~/.config/herdr-app/mods/{router-quota,workers,personal-tabs,personal-agents,kanban}` (leave `layouts/.state` and active terminals untouched).
+2. Reopen any agents under Workers > Background before removing the Personal layout. Optionally remove `~/.config/herdr-app/layouts/personal.{json,svg}` and `~/.config/herdr-app/mods/{router-quota,workers,personal-tabs,personal-agents,kanban,personal-pane}` (leave `layouts/.state` and active terminals untouched).

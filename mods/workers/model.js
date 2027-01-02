@@ -1,5 +1,7 @@
 const STATUS_WORDS = new Set(['working', 'blocked', 'done', 'idle']);
 const WORKER_NAME_LABEL = 'personal.worker-name';
+export const PARKED_WORKERS_KEY = 'personal.workers.parked.v1';
+const BACKGROUND_TAB = 'background';
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/;
 
 function explicitWorkerName(terminal) {
@@ -16,7 +18,7 @@ function normalizeStatus(status) {
   return 'unknown';
 }
 
-export function workersInSpace(space, agents = [], panes = [], terminals = []) {
+export function workersInSpace(space, agents = [], panes = [], terminals = [], parked = null) {
   if (!space || !Array.isArray(space.tabs)) return [];
 
   const live = new Map(
@@ -52,10 +54,23 @@ export function workersInSpace(space, agents = [], panes = [], terminals = []) {
     }
   }
 
+  const background = new Map();
+  for (const [address, t] of live) {
+    const record = parked?.[address];
+    if (!allPanes.has(address) && Number.isFinite(t.created_ms) && record?.created === t.created_ms) {
+      background.set(address, record);
+      if (record.space === space.id) {
+        belong.set(address, BACKGROUND_TAB);
+        directSeeds.add(address);
+      }
+    }
+  }
+
   // Explicit membership in another space/tab wins over parent chains.
   const isExternal = (address) =>
     (allAgents.has(address) && allAgents.get(address).space !== space.id)
-    || (allPanes.has(address) && !tabs.has(allPanes.get(address).tab));
+    || (allPanes.has(address) && !tabs.has(allPanes.get(address).tab))
+    || (background.has(address) && background.get(address).space !== space.id);
 
   let changed = true;
   while (changed) {
@@ -73,6 +88,7 @@ export function workersInSpace(space, agents = [], panes = [], terminals = []) {
     const t = live.get(address);
     const a = allAgents.get(address);
     const p = allPanes.get(address);
+    const record = background.get(address);
 
     const rawParent = t?.parent;
     const hasRealParent =
@@ -84,21 +100,23 @@ export function workersInSpace(space, agents = [], panes = [], terminals = []) {
     const parent = hasRealParent && belong.get(rawParent) === tab ? rawParent : null;
     const kind = hasRealParent ? 'delegated' : 'direct';
     const rawStatus = a?.status ?? p?.status ?? t?.status;
-    const fallbackName = p?.name || a?.pane_name || t?.name || a?.program?.name || p?.program?.name || t?.program?.name || address;
+    const fallbackName = p?.name || a?.pane_name || record?.name || t?.name || a?.program?.name || p?.program?.name || t?.program?.name || address;
     const delegatedName = kind === 'delegated' ? explicitWorkerName(t) : null;
 
     out.push({
       address,
       tab,
       pane: p?.pane ?? null,
+      parked: Boolean(record),
+      created: t.created_ms,
       parent,
       kind,
       status: normalizeStatus(rawStatus),
       since: a?.since ?? null,
       name: delegatedName ?? fallbackName,
       title: a?.title || p?.title || t?.title || '',
-      app: a?.app ?? null,
-      program: a?.program ?? p?.program ?? t?.program ?? null,
+      app: a?.app ?? record?.app ?? null,
+      program: a?.program ?? p?.program ?? t?.program ?? record?.program ?? null,
       cwd: p?.cwd ?? t?.foreground?.cwd ?? null,
     });
   }
@@ -173,7 +191,9 @@ export function workerRows(space, workers = [], filter = 'all') {
       if (!visited.has(w.address)) visit(w, 0);
     }
 
-    const tab = tabMeta.get(tabId)?.tab ?? { id: tabId, name: tabId, named: false };
+    const tab = tabId === BACKGROUND_TAB
+      ? { id: tabId, name: 'Background', named: true }
+      : tabMeta.get(tabId)?.tab ?? { id: tabId, name: tabId, named: false };
     groups.push({ tab, rows });
   }
 
@@ -195,11 +215,11 @@ function isCanonicalHermes(worker) {
   return programKey === 'hermes' || oscApp === 'hermes';
 }
 
-export function resolveWorkerAction(action, selectedAddress, selectionSpaceId, activeSpace, agents = [], panes = [], terminals = []) {
+export function resolveWorkerAction(action, selectedAddress, selectionSpaceId, activeSpace, agents = [], panes = [], terminals = [], parked = null) {
   if (!activeSpace || !selectedAddress || activeSpace.id !== selectionSpaceId) {
     return { ok: false, reason: 'stale' };
   }
-  const current = workersInSpace(activeSpace, agents, panes, terminals);
+  const current = workersInSpace(activeSpace, agents, panes, terminals, parked);
   const target = current.find((w) => w.address === selectedAddress);
   if (!target) {
     return { ok: false, reason: 'missing' };
@@ -210,7 +230,7 @@ export function resolveWorkerAction(action, selectedAddress, selectionSpaceId, a
   if (action === 'open') {
     return {
       ok: true,
-      command: target.pane ? 'pane.focus' : 'terminal.peek',
+      command: target.pane ? 'pane.focus' : target.parked ? 'terminal.keep' : 'terminal.peek',
       args: { terminal: target.address },
       target,
     };
@@ -223,11 +243,21 @@ export function resolveWorkerAction(action, selectedAddress, selectionSpaceId, a
       target,
     };
   }
+  if (action === 'close' && target.parked) {
+    return { ok: true, command: 'terminal.kill', args: { terminal: target.address }, target };
+  }
   return { ok: false, reason: 'unsupported' };
 }
 
 export function workerActions(worker, activeTabId = null) {
   if (!worker || typeof worker !== 'object') return [];
+  if (worker.parked) {
+    return [
+      { id: 'open', label: 'Open terminal' },
+      { id: 'peek', label: 'Peek' },
+      { id: 'close', label: 'Close agent' },
+    ];
+  }
   if (
     worker.kind === 'direct'
     && Boolean(worker.pane)

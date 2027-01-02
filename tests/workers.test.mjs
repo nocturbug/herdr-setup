@@ -3,6 +3,33 @@ import assert from 'node:assert/strict';
 import { workersInSpace, workerRows, resolveWorkerAction, workerActions } from '../mods/workers/model.js';
 import { isAgyWorker, parseAgyQuota, agyCliPath } from '../mods/workers/agy-quota.js';
 
+test('parked root keeps its identity in Workers after its original tab disappears', () => {
+  const space = { id: 'sp-a', tabs: [{ id: 'ta', active: true }] };
+  const terminal = { address: 't1', state: 'live', created_ms: 100, status: 'working' };
+  const other = { address: 't2', parent: 't1', state: 'live' };
+  const parked = { t1: { space: 'sp-a', created: 100, name: 'Build agent' } };
+  const [agent, child] = workersInSpace(space, [], [], [terminal, other], parked);
+  assert.equal(agent?.address, 't1');
+  assert.equal(agent.name, 'Build agent');
+  assert.equal(agent.pane, null);
+  assert.equal(agent.status, 'working');
+  assert.equal(child.parent, 't1');
+  assert.deepEqual(workersInSpace({ ...space, id: 'sp-b' }, [], [], [terminal, other], parked), []);
+  assert.deepEqual(workerActions(agent, 'ta').map(a => a.id), ['open', 'peek', 'close']);
+  assert.equal(workerRows(space, [agent, child]).groups[0].tab.name, 'Background');
+
+  const resolve = (action, current = terminal, panes = [], active = space) =>
+    resolveWorkerAction(action, 't1', 'sp-a', active, [], panes, [current, other], parked);
+  assert.equal(resolve('open').command, 'terminal.keep');
+  assert.equal(resolve('peek').command, 'terminal.peek');
+  assert.equal(resolve('close').command, 'terminal.kill');
+  assert.deepEqual(resolve('close').args, { terminal: 't1' });
+  assert.equal(resolve('close', { ...terminal, state: 'finished' }).ok, false);
+  assert.equal(resolve('close', { ...terminal, created_ms: 999 }).ok, false);
+  assert.equal(resolve('close', terminal, [], { ...space, id: 'sp-b' }).ok, false);
+  assert.equal(resolve('close', terminal, [{ tab: 'ta', pane: 'p1', terminal: 't1', program: { agent: true } }]).ok, false);
+});
+
 test('distinguishes direct vs delegated workers, pane target, and live descendants', () => {
   const space = { id: 'sp-a', tabs: [{ id: 'ta' }, { id: 'tb' }] };
   const agents = [
